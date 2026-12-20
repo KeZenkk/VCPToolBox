@@ -42,8 +42,31 @@
   "sessionSurface": {
     "allowInMemoryPayload": true,
     "ragMode": "tail_ephemeral",
+    "ragModeOverrides": [
+      {
+        "id": "stravia-127-23471",
+        "urlPattern": "http://127.0.0.1:23471/*",
+        "ragMode": "epoch_delta_replay"
+      },
+      {
+        "id": "stravia-localhost-23471",
+        "urlPattern": "http://localhost:23471/*",
+        "ragMode": "epoch_delta_replay"
+      },
+      {
+        "id": "stravia-model-alias",
+        "modelPattern": "*stravia*",
+        "ragMode": "epoch_delta_replay"
+      }
+    ],
     "freezeRagInToolLoop": true,
-    "stripEmptyRagHeaders": true
+    "stripEmptyRagHeaders": true,
+    "maxEntriesPerSource": 256,
+    "maxBytesPerEntry": 262144,
+    "maxBytesPerTrack": 4194304,
+    "maxGlobalBytes": 33554432,
+    "ttlSeconds": 3600,
+    "maxRetainSeconds": 7200
   },
   "providerAffinity": {
     "channels": [],

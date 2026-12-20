@@ -742,3 +742,58 @@ test('StreamHandler: 纯 archery 合法块与坏块混杂时，坏块诊断随�
   assert.match(requests[0].messages.at(-1).content, /MISSING_TOOL_NAME/);
   assert.match(res.output, /收到错误并完成/);
 });
+
+test('buildTextCorrectionPrompt: preferNativeFc=true 时引导原生 vcptools 且不反贴文本协议模板', () => {
+  const errs = [{ blockIndex: 1, errorCode: 'UNCLOSED_TOOL_BLOCK', message: '缺少闭合标记' }];
+  const nativePrompt = protocolCorrection.buildTextCorrectionPrompt(errs, { preferNativeFc: true });
+  assert.match(nativePrompt, /UNCLOSED_TOOL_BLOCK/);
+  assert.match(nativePrompt, /vcptools/);
+  assert.doesNotMatch(nativePrompt, /maid:「始」/);
+  assert.doesNotMatch(nativePrompt, /tool_name:「始」/);
+
+  const textPrompt = protocolCorrection.buildTextCorrectionPrompt(errs);
+  assert.match(textPrompt, /<<<\[TOOL_REQUEST\]>>>/);
+  assert.match(textPrompt, /tool_name:「始」/);
+});
+
+test('StreamHandler: explicitlyHostedNativeFc=true 遇文本协议错误时不再回喂文本模板', async () => {
+  const sseText = text => ({
+    ok: true,
+    status: 200,
+    body: Readable.from([Buffer.from(
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: text }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`
+    )])
+  });
+  const unclosed = '<<<[TOOL_REQUEST]>>>\nmaid:「始」Nova「末」,\ntool_name:「始」DemoPlugin「末」';
+  const requests = [];
+  const res = {
+    writableEnded: false,
+    destroyed: false,
+    output: '',
+    write(chunk, cb) { this.output += chunk; cb?.(); return true; },
+    end() { this.writableEnded = true; }
+  };
+
+  const handler = new StreamHandler({
+    originalBody: { model: 'test-model', messages: [{ role: 'user', content: 'go' }], requestId: 'req-hosted-text-fix' },
+    pluginManager: mockPluginManager,
+    abortController: new AbortController(),
+    ToolCallParser,
+    explicitlyHostedNativeFc: true,
+    toolExecutor: { execute: async () => ({ success: true, content: [{ type: 'text', text: 'ok' }] }) },
+    isToolResultError: () => false,
+    maxVCPLoopStream: 5,
+    fetchWithRetry: async (_url, options) => {
+      requests.push(JSON.parse(options.body));
+      return sseText('已改回完成');
+    }
+  });
+
+  const outcome = await handler.handle({}, res, sseText(unclosed));
+  assert.equal(outcome.completed, true);
+  assert.equal(requests.length, 1);
+  const correctionMsg = requests[0].messages.at(-1).content;
+  assert.match(correctionMsg, /UNCLOSED_TOOL_BLOCK/);
+  assert.match(correctionMsg, /vcptools/);
+  assert.doesNotMatch(correctionMsg, /tool_name:「始」/);
+});

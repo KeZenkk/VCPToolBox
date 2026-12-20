@@ -272,6 +272,8 @@ const SYSTEM_NOTICE_HEADER_RE = /^\s*\[系统通知\][\s\S]*?——以上系统�
 const EPHEMERAL_INJECTION_MARKERS = [
     '<!-- VCP_RAG_BLOCK_START',
     '<!-- VCP_CCE_RAG_SLOT',
+    '<!-- VCP_CCE_SURFACE_LEAF',
+    '——VCP系统广播通知栏——',
     '————VCP元思维模块————',
     '$$势陷[',
     '# JEV 语义工具入口',

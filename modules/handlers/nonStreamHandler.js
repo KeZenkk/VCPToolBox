@@ -695,7 +695,9 @@ class NonStreamHandler {
           currentMessagesForNonStreamLoop.push(...assistantMessages);
           currentMessagesForNonStreamLoop.push({
             role: 'user',
-            content: protocolCorrection.buildTextCorrectionPrompt(textProtocolErrors)
+            content: protocolCorrection.buildTextCorrectionPrompt(textProtocolErrors, {
+              preferNativeFc: Boolean(this.context.explicitlyHostedNativeFc)
+            })
           });
           console.warn(`[VCP NonStream Protocol Correction] requestId=${originalBody?.requestId || originalBody?.messageId || 'unknown'} 文本工具协议校验失败 (${textProtocolErrors.map(e => e.errorCode).join(', ')})，正在内存纠偏重试（第 ${correctionRetries}/${maxCorrectionRetries} 次）`);
           const retryBudgetNotice = checkLoopBudget(currentMessagesForNonStreamLoop);

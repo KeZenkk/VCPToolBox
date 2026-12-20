@@ -800,3 +800,46 @@ test('①-D-3: epoch_delta_replay forgetRules 即时撤权不复活 + 门禁 fai
   assert.equal(pTool.messages[pTool.messages.length - 1].role, 'tool');
   assert.ok(pTool.messages.some((m) => typeof m.content === 'string' && m.content.includes('[Error] 检索超时')));
 });
+
+test('①-E-1: sessionSurface.ragModeOverrides 按渠道/模型白名单分流 + 非法配置 fail-closed + backendCompaction 瞬态叶识别', () => {
+  const { parseConfig, resolveSessionSurfaceRagMode } = require('../modules/contextContinuity');
+  const { isEphemeralSystemInjectionText } = require('../modules/backendCompaction/textPhase');
+
+  const cfg = parseConfig({
+    schemaVersion: 1,
+    mode: 'observe',
+    features: { sessionSurface: true, producerAdapters: true },
+    sessionSurface: {
+      allowInMemoryPayload: true,
+      ragMode: 'tail_ephemeral',
+      ragModeOverrides: [
+        { id: 'stravia-local', urlPattern: 'http://127.0.0.1:23471/*', ragMode: 'epoch_delta_replay' },
+        { id: 'stravia-alias', modelPattern: '*stravia*', ragMode: 'epoch_delta_replay' },
+      ],
+    },
+  });
+  assert.equal(cfg.mode, 'observe');
+  assert.equal(resolveSessionSurfaceRagMode(cfg, { routeUrl: 'http://127.0.0.1:23471/v1/chat/completions', model: 'gemini-helium' }), 'epoch_delta_replay');
+  assert.equal(resolveSessionSurfaceRagMode(cfg, { routeUrl: 'http://127.0.0.1:3000/v1/chat/completions', model: 'stravia/gemini-helium' }), 'epoch_delta_replay');
+  assert.equal(resolveSessionSurfaceRagMode(cfg, { routeUrl: 'http://127.0.0.1:3000/v1/chat/completions', model: 'deepseek-v4.1-flash' }), 'tail_ephemeral');
+
+  const warnings = [];
+  const bad1 = parseConfig({
+    schemaVersion: 1,
+    mode: 'observe',
+    sessionSurface: { ragModeOverrides: [{ ragMode: 'epoch_delta_replay' }] },
+  }, { warn: (m) => warnings.push(m) });
+  assert.equal(bad1.mode, 'off');
+  assert.ok(warnings.length > 0);
+
+  const bad2 = parseConfig({
+    schemaVersion: 1,
+    mode: 'observe',
+    sessionSurface: { ragModeOverrides: [{ urlPattern: 'http://127.0.0.1:23471/*', ragMode: 'bogus' }] },
+  });
+  assert.equal(bad2.mode, 'off');
+
+  assert.equal(isEphemeralSystemInjectionText('[系统提示:]\n[系统通知]\n——VCP系统广播通知栏——\n1. 测试\n[系统通知结束]'), true);
+  assert.equal(isEphemeralSystemInjectionText('[系统提示:]\n<!-- VCP_CCE_SURFACE_LEAF -->\nbody'), true);
+  assert.equal(isEphemeralSystemInjectionText('[系统通知]\n——VCP系统广播通知栏——\n用户手打伪装'), false);
+});

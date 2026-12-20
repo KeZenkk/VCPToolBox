@@ -582,6 +582,7 @@ class StreamHandler {
                 model: originalBody.model,
                 choices: [{ index: 0, delta: {
                   tool_calls: calls.map((call, index) => ({ ...call, index })),
+                  ...(message.reasoning_content ? { vcp_reasoning_content: message.reasoning_content } : {}),
                   vcp_tool_calls_complete: true,
                 }, finish_reason: null }],
               })}\n\n`);
@@ -1245,7 +1246,9 @@ class StreamHandler {
           correctionRetries += 1;
           currentMessagesForLoop.push({
             role: 'user',
-            content: protocolCorrection.buildTextCorrectionPrompt(textProtocolErrors)
+            content: protocolCorrection.buildTextCorrectionPrompt(textProtocolErrors, {
+              preferNativeFc: Boolean(this.context.explicitlyHostedNativeFc)
+            })
           });
           console.warn(`[VCP Protocol Correction] requestId=${id || 'unknown'} 文本工具协议校验失败 (${textProtocolErrors.map(e => e.errorCode).join(', ')})，正在内存纠偏重试（第 ${correctionRetries}/${maxCorrectionRetries} 次）`);
           if (!res.writableEnded && !res.destroyed) {
@@ -1403,6 +1406,23 @@ class StreamHandler {
           choices: [{ index: 0, delta: { content }, finish_reason: null }]
         })}\n\n`);
       };
+      const emitNativeToolResults = (nativeMessages) => {
+        if (!(this.context.explicitlyHostedNativeFc || process.env.VCP_FC_FORWARD_TO_CLIENT === 'true')) return;
+        if (!Array.isArray(nativeMessages) || !nativeMessages.length) return;
+        if (res.writableEnded || res.destroyed || abortController?.signal.aborted) return;
+        res.write(`data: ${JSON.stringify({
+          id: `chatcmpl-vcp-tool-results-${Date.now()}`,
+          object: 'chat.completion.chunk',
+          created: Math.floor(Date.now() / 1000),
+          model: originalBody.model,
+          choices: [{ index: 0, delta: {
+            vcp_tool_results: nativeMessages.map(m => ({
+              tool_call_id: m.tool_call_id,
+              content: m.content,
+            })),
+          }, finish_reason: null }]
+        })}\n\n`);
+      };
 
       // 执行 Archery 调用      const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
         try {
@@ -1443,7 +1463,11 @@ class StreamHandler {
       // 处理纯 Archery 的错误、用户审核留言或同轮混杂的文本协议错误；成功留言不改变工具成功状态。
       if (normalCalls.length === 0 && (archeryErrorContents.length > 0 || textProtocolErrorGroups.length > 0)) {
         const combinedArcheryGroups = [...archeryGroups, ...textProtocolErrorGroups];
-        if (nativeTurn) appendReceipts(buildNativeToolMessages(nativeTurn.calls, archeryGroups), archeryGroups);
+        if (nativeTurn) {
+          const nativeMsgs = buildNativeToolMessages(nativeTurn.calls, archeryGroups);
+          appendReceipts(nativeMsgs, archeryGroups);
+          emitNativeToolResults(nativeMsgs);
+        }
         else appendReceipts([await buildToolPayloadMessage(combinedArcheryGroups)], combinedArcheryGroups);
 
         let archeryLoopCompacted = false;
@@ -1667,7 +1691,11 @@ class StreamHandler {
         ...archeryGroups,
         ...textProtocolErrorGroups
       ];
-      if (nativeTurn) appendReceipts(buildNativeToolMessages(nativeTurn.calls, modelResultGroups), modelResultGroups);
+      if (nativeTurn) {
+        const nativeMsgs = buildNativeToolMessages(nativeTurn.calls, modelResultGroups);
+        appendReceipts(nativeMsgs, modelResultGroups);
+        emitNativeToolResults(nativeMsgs);
+      }
       else appendReceipts([await buildToolPayloadMessage(modelResultGroups, maybeTranslateToolPayloadMedia)], modelResultGroups);
 
       let normalLoopCompacted = false;

@@ -705,11 +705,21 @@ function inspectTextToolCalls(content, options = {}) {
 /**
  * 为文本协议错误构造给模型的极简纠错提示（仅进入内存循环，不入库）。
  */
-function buildTextCorrectionPrompt(protocolErrors) {
+function buildTextCorrectionPrompt(protocolErrors, options = {}) {
+  const preferNativeFc = Boolean(options && options.preferNativeFc);
   const list = (Array.isArray(protocolErrors) ? protocolErrors : [])
     .slice(0, 6)
     .map((err, idx) => `${idx + 1}. [${err.errorCode}] ${err.message}`)
     .join('\n');
+
+  if (preferNativeFc) {
+    return [
+      '[系统纠错提示] 你上一轮输出了未通过校验的文本工具块，工具未执行：',
+      list,
+      '',
+      '当前会话已启用原生函数调用（vcptools）。请不要输出 <<<[TOOL_REQUEST]>>> 文本工具块，也不要重复粘贴文本格式示范；请直接改用原生 `vcptools` 函数调用发起请求（直调传 `tool_name`、可选 `command` 与其余顶层参数；语义路由传 `JEV` 字符串）。'
+    ].join('\n');
+  }
 
   return [
     '[系统纠错提示] 你上一轮输出的工具调用未通过 VCP 协议校验，工具未执行：',

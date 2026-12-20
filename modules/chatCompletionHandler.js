@@ -1945,6 +1945,8 @@ class ChatCompletionHandler {
                   anchors: cceProtocolState.anchors || [],
                   sessionScope: cceSessionScope,
                   trackScope: cceTrackScope,
+                  routeUrl: apiUrl || '',
+                  model: finalUpstreamBody.model || requestedModelName || '',
                   allowMoveEphemeralTrayTail: true,
                 });
                 if (surfaceProj && Array.isArray(surfaceProj.candidateEntries)) {

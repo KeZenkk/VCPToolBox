@@ -43,6 +43,8 @@ const {
 } = require('./memoryProjection');
 const {
   ProviderAffinityController,
+  normalizeChannelUrl,
+  matchSimpleGlob,
   normalizeAffinityConfig,
   normalizeChannelEntry,
   matchChannelCapability,
@@ -186,6 +188,7 @@ const DEFAULT_CONFIG = Object.freeze({
   sessionSurface: Object.freeze({
     allowInMemoryPayload: false,
     ragMode: RAG_SURFACE_MODES.IN_PLACE_REPLAY,
+    ragModeOverrides: Object.freeze([]),
     freezeRagInToolLoop: false,
     stripEmptyRagHeaders: true,
     maxEntriesPerSource: DEFAULT_STORE_LIMITS.maxEntriesPerSource,
@@ -198,6 +201,72 @@ const DEFAULT_CONFIG = Object.freeze({
     maxTracks: DEFAULT_STORE_LIMITS.maxTracks,
   }),
 });
+
+function isValidRagSurfaceMode(value) {
+  return (
+    value === RAG_SURFACE_MODES.IN_PLACE_REPLAY
+    || value === RAG_SURFACE_MODES.TAIL_EPHEMERAL
+    || value === RAG_SURFACE_MODES.EPOCH_DELTA_REPLAY
+  );
+}
+
+function normalizeRagModeOverrides(rawOverrides, warn = () => {}) {
+  if (!Array.isArray(rawOverrides)) {
+    warn('sessionSurface.ragModeOverrides 必须是数组，已回退为 off');
+    return null;
+  }
+  const normalized = [];
+  for (let i = 0; i < rawOverrides.length; i += 1) {
+    const item = rawOverrides[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      warn(`sessionSurface.ragModeOverrides[${i}] 必须是对象，已回退为 off`);
+      return null;
+    }
+    const rawMode = typeof item.ragMode === 'string' ? item.ragMode.trim().toLowerCase() : '';
+    if (!isValidRagSurfaceMode(rawMode)) {
+      warn(`sessionSurface.ragModeOverrides[${i}].ragMode 非法 ("${item.ragMode}")，已回退为 off`);
+      return null;
+    }
+    const urlPattern = typeof item.urlPattern === 'string' ? item.urlPattern.trim() : '';
+    const modelPattern = typeof item.modelPattern === 'string' ? item.modelPattern.trim() : '';
+    if (!urlPattern && !modelPattern) {
+      warn(`sessionSurface.ragModeOverrides[${i}] 至少需要 urlPattern 或 modelPattern 之一，已回退为 off`);
+      return null;
+    }
+    normalized.push(Object.freeze({
+      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `override-${i}`,
+      urlPattern,
+      modelPattern,
+      ragMode: rawMode,
+    }));
+  }
+  return Object.freeze(normalized);
+}
+
+/**
+ * 纯函数：按渠道 URL 与模型白名单解析当前请求的 sessionSurface.ragMode。
+ * 按配置顺序首个命中生效；未命中或未配置时回退全局 sessionSurface.ragMode。
+ */
+function resolveSessionSurfaceRagMode(config, { routeUrl = '', model = '' } = {}) {
+  const fallback = isValidRagSurfaceMode(config?.sessionSurface?.ragMode)
+    ? config.sessionSurface.ragMode
+    : RAG_SURFACE_MODES.IN_PLACE_REPLAY;
+  const overrides = config?.sessionSurface?.ragModeOverrides;
+  if (!Array.isArray(overrides) || overrides.length === 0) return fallback;
+  const normUrl = routeUrl ? normalizeChannelUrl(routeUrl) : '';
+  const normModel = String(model || '').trim().toLowerCase();
+  for (const rule of overrides) {
+    if (!rule || !isValidRagSurfaceMode(rule.ragMode)) continue;
+    if (rule.urlPattern) {
+      if (!normUrl || !matchSimpleGlob(normUrl, rule.urlPattern.toLowerCase())) continue;
+    }
+    if (rule.modelPattern) {
+      if (!normModel || !matchSimpleGlob(normModel, rule.modelPattern.toLowerCase())) continue;
+    }
+    return rule.ragMode;
+  }
+  return fallback;
+}
 
 function isPosSafeInt(v) {
   return typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
@@ -507,15 +576,16 @@ function parseConfig(raw, options = {}) {
     }
     if (rawSs.ragMode !== undefined) {
       const m = typeof rawSs.ragMode === 'string' ? rawSs.ragMode.trim().toLowerCase() : '';
-      if (
-        m !== RAG_SURFACE_MODES.IN_PLACE_REPLAY
-        && m !== RAG_SURFACE_MODES.TAIL_EPHEMERAL
-        && m !== RAG_SURFACE_MODES.EPOCH_DELTA_REPLAY
-      ) {
+      if (!isValidRagSurfaceMode(m)) {
         warn(`sessionSurface.ragMode 非法 ("${rawSs.ragMode}")，已回退为 off`);
         return off();
       }
       sessionSurface.ragMode = m;
+    }
+    if (rawSs.ragModeOverrides !== undefined) {
+      const overrides = normalizeRagModeOverrides(rawSs.ragModeOverrides, warn);
+      if (overrides === null) return off();
+      sessionSurface.ragModeOverrides = overrides;
     }
     if (rawSs.freezeRagInToolLoop !== undefined) {
       if (typeof rawSs.freezeRagInToolLoop !== 'boolean') {
@@ -879,16 +949,14 @@ function createEngine(options = {}) {
       trackScope = null,
       allowMoveEphemeralTrayTail = true,
       ragMode = null,
+      routeUrl = '',
+      model = '',
       stripEmptyRagHeaders = null,
     } = {}) {
       const envDisabled = process.env.CCE_DISABLED === '1' || String(process.env.CCE_MODE || '').toLowerCase() === 'off';
-      const effectiveRagMode = (
-        ragMode === RAG_SURFACE_MODES.TAIL_EPHEMERAL
-        || ragMode === RAG_SURFACE_MODES.EPOCH_DELTA_REPLAY
-        || ragMode === RAG_SURFACE_MODES.IN_PLACE_REPLAY
-      )
+      const effectiveRagMode = isValidRagSurfaceMode(ragMode)
         ? ragMode
-        : (config.sessionSurface?.ragMode || RAG_SURFACE_MODES.IN_PLACE_REPLAY);
+        : resolveSessionSurfaceRagMode(config, { routeUrl, model });
       const allowInPlaceReplay = Boolean(
         !envDisabled
         && config.mode !== 'off'
@@ -1059,4 +1127,6 @@ module.exports = {
   formatEpochLeafMessage,
   buildTailEphemeralLeafMessages,
   projectSessionSurfaceRag,
+  normalizeRagModeOverrides,
+  resolveSessionSurfaceRagMode,
 };
