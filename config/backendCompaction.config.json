@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 2,
+  "enabled": false,
+  "mode": "off",
+  "archiveDir": "",
+  "models": {
+    "primary": "",
+    "fallback": "",
+    "sidecar": "",
+    "apiUrl": "",
+    "apiKey": "",
+    "timeoutMs": 120000
+  },
+  "thresholds": {
+    "autoCompactRatio": 0.85,
+    "maxContextWindowTokens": 0,
+    "hostedFcAutoCapTokens": 350000,
+    "minT1BellyTokens": 2500,
+    "minLoopT1Tokens": 12000,
+    "minFlowlockCompactTokens": 800,
+    "keepRecentUnits": 4,
+    "recentTailMaxTokens": 48000,
+    "gainMinSavedTokens": 1200,
+    "gainMinRatio": 0.15,
+    "maxBlockChars": 0
+  },
+  "recursive": {
+    "fanIn": 4,
+    "maxDepth": 4,
+    "onlyOverWatermark": true
+  },
+  "toolLoop": {
+    "enabled": true,
+    "foldOnTodoDone": true,
+    "foldOnBudgetOver": true
+  },
+  "circuitBreaker": {
+    "failureThreshold": 3,
+    "cooldownMs": 300000
+  },
+  "storage": {
+    "maxSpans": 2000
+  },
+  "telemetry": {
+    "enabled": true,
+    "dir": "",
+    "retentionDays": 7
+  },
+  "asyncPrefetch": {
+    "enabled": false,
+    "triggerRatio": 0.7,
+    "waitRatio": 0.9,
+    "maxOutputTokens": 8192,
+    "timeoutMs": 300000,
+    "maxPerReply": 2
+  },
+  "prompts": {
+    "sidecarSystem": "",
+    "t2System": "",
+    "generalSystem": "",
+    "extraConstraints": ""
+  }
+}

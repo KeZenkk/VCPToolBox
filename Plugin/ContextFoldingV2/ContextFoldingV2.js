@@ -12,6 +12,23 @@ const { projectContextEmbeddingInput } = require('../../modules/contextEmbedding
 const FOLDING_PREFIX = '[VCP上下文语义折叠-本层摘要:';
 // 使用 [\s\S]+? 而非 .+? 以兼容模型输出多行摘要的情况
 const FOLDING_REGEX = /\[VCP上下文语义折叠-本层摘要:([\s\S]+?)\]/;
+
+/**
+ * Forge 双轨互斥：编程楼归纯后端 backendCompaction 的 T1 腹地折叠，绝不进 4K 截断摘要。
+ * 工具族判定复用 backendCompaction 的协议块扫描，避免正文提及工具名造成误判。
+ */
+function isForgeFloor(text) {
+    if (typeof text !== 'string' || !text) return false;
+    if (/ForgeFold·T1|【Forge 工程账本|\[VCP-BCMP:/.test(text)) return true;
+    if (!text.includes('ProjectForge') && !text.includes('RemoteProjectForge') && !text.includes('TOOL_REQUEST')) return false;
+    try {
+        const { segmentAtomicUnits } = require('../../modules/backendCompaction/textPhase.js');
+        const { hasForgeTodoSignal } = require('../../modules/backendCompaction/ledger.js');
+        return hasForgeTodoSignal(segmentAtomicUnits([{ role: 'assistant', content: text }]));
+    } catch {
+        return false;
+    }
+}
 // 支持两种激活格式：双花括号（可能被 messageProcessor 替换）和双方括号（最安全）
 const ACTIVATION_PLACEHOLDER = '{{ContextFoldingV2}}';
 const ACTIVATION_PLACEHOLDER_BRACKET = '[[ContextFoldingV2]]';
@@ -234,6 +251,10 @@ class ContextFoldingV2 {
             for (const candidate of candidates) {
                 const msg = newMessages[candidate.index];
                 const content = this._getContent(msg);
+
+                // Forge 双轨互斥：编程楼交给纯后端 backendCompaction 的 T1 腹地折叠。
+                // 这里整楼跳过，避免 4K 截断把 19 万字的代码/工具楼压成 100 字摘要。
+                if (isForgeFloor(content)) continue;
 
                 // 跳过已折叠的内容
                 if (content.startsWith(FOLDING_PREFIX)) continue;

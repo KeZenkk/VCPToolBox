@@ -9,6 +9,7 @@ const { buildInputAudit } = require('../inputAudit');
 const { NATIVE_CALL_ID, collectStreamToolCalls, admitNativeCalls, rejectionNotice, buildNativeToolMessages } = require('../nativeToolLoop');
 const protocolCorrection = require('../vcpLoop/protocolCorrection');
 const { gateBusyAt } = require('../vcpLoop/breakpointCompaction');
+const backendCompaction = require('../backendCompaction/index.js');
 
 const {
   extractReasoningText,
@@ -91,6 +92,7 @@ class StreamHandler {
       clientIp,
       _refreshRagBlocksIfNeeded,
       fetchWithRetry,
+      continuityTrace,
       vcpToolUseForbidden,
       apiConnectionTimeoutMs,
       semanticModelFallbackCandidates,
@@ -113,6 +115,48 @@ class StreamHandler {
     );
     const reasoningTag = normalizeReasoningTag(reasoningToContentTag);
     const id = originalBody.requestId || originalBody.messageId;
+    const backendCompactionDisabled = backendCompaction.resolveRequestCompactionControl({
+      requestPreprocessorConfig,
+    }).disabled;
+    const compactionRequestId = backendCompaction.resolveCompactionRequestId({
+      explicitId: requestPreprocessorConfig?.backendCompactionRequestId,
+      requestId: originalBody?.requestId,
+      messageId: originalBody?.messageId,
+      tavernRequestId: requestPreprocessorConfig?.tavernContext?.requestId,
+      fallbackId: id,
+    });
+    const makeBackendDispatchObserver = (projectedBody, phase = 'tool_loop', round = null) => (
+      backendCompactionDisabled ? null : (attemptModel, sentBody) => {
+        try {
+          backendCompaction.noteDispatch(compactionRequestId, {
+            model: attemptModel || originalBody?.model,
+            body: sentBody,
+            projectedBody,
+            apiUrl,
+            apiKey,
+            phase,
+            round,
+          });
+        } catch { /* 派发遥测绝不阻断主流式循环 */ }
+      }
+    );
+    const activeContinuity = continuityTrace?.enabled ? continuityTrace : null;
+    const settleStreamTurn = (response, data, overrideOutcome = null, reason = null) => {
+      if (!activeContinuity || !response) return;
+      try {
+        const ticket = activeContinuity.ticketForResponse(response);
+        if (!ticket) return;
+        const outcome = overrideOutcome || (
+          data?.streamAborted ? 'cancelled'
+            : data?.hasPayloadError ? 'protocol_error'
+              : data?.malformedFunctionCall && !data?.completed ? 'protocol_error'
+                : data?.completed ? 'accepted'
+                  : !response.ok ? 'http_error'
+                    : 'incomplete'
+        );
+        activeContinuity.settle(ticket, outcome, reason ? { reason } : undefined);
+      } catch { /* CCE 观测绝不阻断主流式循环 */ }
+    };
 
     const waitForHandoff = async () => {
       console.log(`[Handoff] WAITING: requestId=${id}. 工具回执已发送；因 ready 暂缓下一轮上游 AI 请求，等待 Interrupt 或 cancel（最多2秒），尚未向 AI 派发。`);
@@ -129,7 +173,13 @@ class StreamHandler {
       }
     };
 
-    let currentMessagesForLoop = originalBody.messages ? JSON.parse(JSON.stringify(originalBody.messages)) : [];
+    const projectOutbound = this.context.projectOutbound || projectToolBatchForUpstream;
+    const loopSeedMessages = Array.isArray(this.context.initialLoopMessages)
+      ? this.context.initialLoopMessages
+      : originalBody.messages;
+    let currentMessagesForLoop = Array.isArray(loopSeedMessages)
+      ? JSON.parse(JSON.stringify(loopSeedMessages))
+      : [];
     let recursionDepth = 0;
     // 来源只跟随消息对象，不写入历史或模型请求。
     const receipts = new WeakMap();
@@ -140,8 +190,7 @@ class StreamHandler {
         receipts.set(message, { round: recursionDepth + 1, groups: matched.map(g => ({ name: g.name })) });
       }
       currentMessagesForLoop.push(...messages);
-    };
-    const maxRecursion = maxVCPLoopStream || 5;
+    };    const maxRecursion = maxVCPLoopStream || 5;
     const maxCorrectionRetries = protocolCorrection.getMaxCorrectionRetries(this.context.maxProtocolCorrectionRetries);
     let correctionRetries = 0;
     let currentAIContentForLoop = '';
@@ -205,6 +254,7 @@ class StreamHandler {
     // 辅助函数：处理 AI 响应流 (优化版：直通转发 + 后台解析 + chunk 空闲超时保护)
     const readAIResponseStream = async (aiResponse, isInitialCall) => {
       let auditSent = false;
+      const attemptTicket = activeContinuity ? activeContinuity.ticketForResponse(aiResponse) : null;
       if (!res.writableEnded && !res.destroyed) {
         try {
           this.context.loopCompaction?.sendNoticeOnce?.(vcp_checkpoint => {
@@ -294,6 +344,18 @@ class StreamHandler {
           if (parsedData?.usage) budgetGuard?.noteUsage(parsedData.usage, aiResponse?.vcpAttemptModel);
           // 断点压缩按每轮的实际用量判断有没有过线。
           this.context.loopCompaction?.noteUsage(parsedData?.usage);
+          if (!backendCompactionDisabled && parsedData?.usage) {
+            try {
+              backendCompaction.noteUsage(compactionRequestId, parsedData.usage, {
+                actualModel: aiResponse?.vcpAttemptModel || originalBody?.model,
+              });
+            } catch { /* 压缩遥测绝不阻断主流式消费 */ }
+          }
+          if (attemptTicket && parsedData?.usage) {
+            try {
+              activeContinuity.usage(attemptTicket, parsedData.usage, { source: 'chat' });
+            } catch { /* CCE 用量观测绝不阻断主流式消费 */ }
+          }
           if (parsedData?.error) {
             invalidPayload = true;
             hasPayloadError = true;
@@ -598,7 +660,6 @@ class StreamHandler {
         // 则判定上游流已冻结，主动中止并 resolve，防止无限挂起
         const resetChunkIdleTimer = () => {
           if (chunkIdleTimer) clearTimeout(chunkIdleTimer);
-          if (contentSilenceTimer) { clearTimeout(contentSilenceTimer); contentSilenceTimer = null; }
           chunkIdleTimer = setTimeout(() => {
             if (streamSettled || streamAborted) return;
             if (takeToolTail('upstream_idle')) return;
@@ -607,6 +668,7 @@ class StreamHandler {
             streamAborted = true;
             const outcome = result();
             if (keepAliveTimer) clearInterval(keepAliveTimer);
+            if (contentSilenceTimer) { clearTimeout(contentSilenceTimer); contentSilenceTimer = null; }
             abortController?.signal.removeEventListener('abort', abortHandler);
             if (aiResponse.body && !aiResponse.body.destroyed) {
               aiResponse.body.destroy();
@@ -645,6 +707,7 @@ class StreamHandler {
               } catch (_) { /* 写失败说明连接已断，交给既有断流逻辑处理 */ }
             }
           }, CONTENT_SILENCE);
+          contentSilenceTimer.unref?.();
         };
 
         resetChunkIdleTimer(); // 启动首次空闲计时
@@ -806,6 +869,7 @@ class StreamHandler {
             } catch (e) { }
           }
           streamSettled = true;
+          settleStreamTurn(aiResponse, null, 'transport_error', 'stream_read_error');
           reject(streamError);
         });
       });
@@ -846,8 +910,19 @@ class StreamHandler {
       round, sentCount: body.messages?.length ?? 0, loopCount: currentMessagesForLoop.length, body,
     });
 
+    const applyTavernOutbound = (body) => body;
+    const runTavernBeforeToolGuard = async (toolCall) => ({ blocked: false, toolCall });
     const prepareLoopRequest = (roundStartIndex) => {
-      const build = () => projectToolBatchForUpstream({ ...originalBody, messages: currentMessagesForLoop, stream: true }, receipts);
+      const planLoopBody = (body, planCtx = {}) => {
+        if (typeof this.context.planOutbound === 'function') {
+          return this.context.planOutbound(body, planCtx);
+        }
+        return body;
+      };
+      const build = (planCtx = {}) => planLoopBody(
+        applyTavernOutbound(projectOutbound({ ...originalBody, messages: currentMessagesForLoop, stream: true }, receipts)),
+        { receipts, ...planCtx }
+      );
       let body = build();
       if (!budgetGuard?.active) {
         sentBody = body;
@@ -855,9 +930,14 @@ class StreamHandler {
       }
       let check = budgetGuard.check(body, 'tool_loop', { silent: budgetGuard.enforcing });
       if (check.over && budgetGuard.enforcing) {
-        const slimmed = contextBudget.slimToFit(currentMessagesForLoop, roundStartIndex, () => budgetGuard.check(build(), 'tool_loop', { silent: true }).over);
+        const slimmed = contextBudget.slimToFit(
+          currentMessagesForLoop,
+          roundStartIndex,
+          () => budgetGuard.check(build(), 'tool_loop', { silent: true }).over,
+          { flowlock: Boolean(budgetGuard.flowlock) }
+        );
         if (slimmed > 0) {
-          body = build();
+          body = build({ reason: 'budget_trim', replanned: true });
           const before = check.estimated;
           check = budgetGuard.check(body, 'tool_loop', { silent: true });
           console.warn(`[ContextBudget] 工具循环超预算，已压缩 ${slimmed} 条较早的工具结果: requestId=${id || 'none'} ${before} -> ${check.estimated} / ${check.limit}`);
@@ -893,13 +973,25 @@ class StreamHandler {
     // Semantic recovery is per upstream turn, separate from transport retries and tool execution.
     const processAIResponseStreamHelper = async (aiResponse, isInitialCall) => {
       let data = await readAIResponseStream(aiResponse, isInitialCall);
-      if (data.streamAborted) return { ...data, content: '', completed: false };
+      if (data.streamAborted) {
+        settleStreamTurn(aiResponse, data, 'cancelled');
+        return { ...data, content: '', completed: false };
+      }
 
-      if (!data.malformedFunctionCall) return data;
-      if (abortController?.signal.aborted || data.streamAborted || res.writableEnded || res.destroyed) return data;
+      if (!data.malformedFunctionCall) {
+        settleStreamTurn(aiResponse, data);
+        return data;
+      }
+      if (abortController?.signal.aborted || data.streamAborted || res.writableEnded || res.destroyed) {
+        settleStreamTurn(aiResponse, data, abortController?.signal.aborted ? 'cancelled' : 'protocol_error');
+        return data;
+      }
 
       const accepted = acceptMalformedToolTurn(data);
-      if (accepted) return accepted;
+      if (accepted) {
+        settleStreamTurn(aiResponse, accepted, 'accepted', 'malformed_tool_turn_accepted');
+        return accepted;
+      }
 
       // Never replay visible body; only complete parsed body tools can survive malformed FC/response.
       const isExplicitMalformedResponse = data.malformedReason === 'MALFORMED_RESPONSE';
@@ -908,6 +1000,8 @@ class StreamHandler {
         !data.message.reasoning_content
       )) {
         const reasonLabel = data.malformedReason || 'MALFORMED_FUNCTION_CALL';
+        const prevTicket = activeContinuity ? activeContinuity.ticketForResponse(aiResponse) : null;
+        settleStreamTurn(aiResponse, data, 'protocol_error', 'malformed_recovery');
         // Internal ToolLoop continuation only: reuse processed messages; never re-enter handle/preprocessors.
         currentMessagesForLoop.push({
           role: 'user',
@@ -915,6 +1009,8 @@ class StreamHandler {
             ? '[系统提示]你的上一个回复触发了上游格式异常导致未能输出正文，请重新整理思路，直接给出回复或规范调用工具。'
             : '[系统提示]你的上一个回复在思维链里输出了call导致报错，不要在思维链里输出call啦，正常回复用户的回复吧！'
         });
+        const recoveryBody = prepareLoopRequest(currentMessagesForLoop.length - 1);
+        if (!recoveryBody) return { ...data, content: '', completed: false };
         const heartbeat = setInterval(() => {
           if (!res.writableEnded && !res.destroyed) {
             try { res.write(': vcp-recovery-keepalive\n\n'); } catch (_) {}
@@ -931,29 +1027,44 @@ class StreamHandler {
               Authorization: `Bearer ${apiKey}`,
               Accept: 'text/event-stream'
             },
-            body: JSON.stringify(noteLoopRequest(projectToolBatchForUpstream({
-              ...originalBody, messages: currentMessagesForLoop, stream: true
-            }, receipts))),
+            body: JSON.stringify(recoveryBody),
             signal: abortController.signal
           }, {
             retries: 1, delay: apiRetryDelay, debugMode: DEBUG_MODE,
-            connectionTimeout: apiConnectionTimeoutMs
+            connectionTimeout: apiConnectionTimeoutMs,
+            continuityTrace: activeContinuity,
+            continuityHop: { hop: recursionDepth + 1, phase: 'recovery', retryOf: prevTicket?.attemptId || null },
+            onDispatch: makeBackendDispatchObserver(recoveryBody, 'tool_loop', recursionDepth + 1)
           });
         } finally {
           clearInterval(heartbeat);
         }
         if (abortController.signal.aborted || res.writableEnded || res.destroyed) {
+          settleStreamTurn(response, null, 'cancelled');
           return { ...data, content: '', completed: false };
         }
         if (!response.ok) {
+          settleStreamTurn(response, null, 'http_error', `http_${response.status}`);
           await streamUpstreamErrorAndEnd(res, response, originalBody.model, 'Malformed FC Recovery');
           return { ...data, content: '', completed: false };
         }
         data = await readAIResponseStream(response, false);
-        if (data.streamAborted) return { ...data, content: '', completed: false };
-        if (!data.malformedFunctionCall) return data;
+        if (data.streamAborted) {
+          settleStreamTurn(response, data, 'cancelled');
+          return { ...data, content: '', completed: false };
+        }
+        if (!data.malformedFunctionCall) {
+          settleStreamTurn(response, data);
+          return data;
+        }
         const acceptedRecovery = acceptMalformedToolTurn(data);
-        if (acceptedRecovery) return acceptedRecovery;
+        if (acceptedRecovery) {
+          settleStreamTurn(response, acceptedRecovery, 'accepted', 'malformed_tool_turn_accepted');
+          return acceptedRecovery;
+        }
+        settleStreamTurn(response, data, 'protocol_error');
+      } else {
+        settleStreamTurn(aiResponse, data, 'protocol_error');
       }
 
       if (!abortController.signal.aborted && !res.writableEnded && !res.destroyed) {
@@ -990,7 +1101,7 @@ class StreamHandler {
         break;
       }
 
-      const roundStartIndex = currentMessagesForLoop.length;
+      let roundStartIndex = currentMessagesForLoop.length;
       const nativeTurn = lastAIResponseData.ownedNativeTurn;
       const nativeReasoning = lastAIResponseData.message?.reasoning_content;
       const canRetryRejectedNative = Boolean(
@@ -1060,12 +1171,16 @@ class StreamHandler {
               body: JSON.stringify(retryBody),
               signal: abortController.signal,
             },
-            { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates }
+            { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates,
+              continuityTrace: activeContinuity,
+              continuityHop: { hop: recursionDepth + 1, phase: 'retry' },
+              onDispatch: makeBackendDispatchObserver(retryBody, 'tool_loop', recursionDepth + 1) }
           );
         } finally {
           clearInterval(retryKeepAlive);
         }
         if (!retryAiResponse.ok) {
+          settleStreamTurn(retryAiResponse, null, 'http_error', `http_${retryAiResponse.status}`);
           await streamUpstreamErrorAndEnd(res, retryAiResponse, originalBody?.model, 'Native Protocol Correction');
           completed = false;
           break;
@@ -1167,12 +1282,16 @@ class StreamHandler {
                 body: JSON.stringify(retryBody),
                 signal: abortController.signal,
               },
-              { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates }
+              { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates,
+                continuityTrace: activeContinuity,
+                continuityHop: { hop: recursionDepth + 1, phase: 'retry' },
+                onDispatch: makeBackendDispatchObserver(retryBody, 'tool_loop', recursionDepth + 1) }
             );
           } finally {
             clearInterval(retryKeepAlive);
           }
           if (!retryAiResponse.ok) {
+            settleStreamTurn(retryAiResponse, null, 'http_error', `http_${retryAiResponse.status}`);
             await streamUpstreamErrorAndEnd(res, retryAiResponse, originalBody?.model, 'Text Protocol Correction');
             completed = false;
             break;
@@ -1266,8 +1385,7 @@ class StreamHandler {
       }
 
       const expandedCalls = await (toolExecutor.expandCalls?.(toolCalls) ?? toolCalls);
-      if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;
-      const { normal: normalCalls, archery: archeryCalls } = ToolCallParser.separate(expandedCalls);
+      if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;      const { normal: normalCalls, archery: archeryCalls } = ToolCallParser.separate(expandedCalls);
       const archeryReceiptGroups = [];
       const archeryStatusSummaryItems = [];
       const visibleToolResults = [];
@@ -1286,10 +1404,12 @@ class StreamHandler {
         })}\n\n`);
       };
 
-      // 执行 Archery 调用
-      const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
+      // 执行 Archery 调用      const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
         try {
-          const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForLoop, { sourceServerName: this.context.sourceServerName });
+          const guard = await runTavernBeforeToolGuard(toolCall, currentMessagesForLoop);
+          const result = guard.blocked
+            ? guard.syntheticResult
+            : await toolExecutor.execute(guard.toolCall, clientIp, currentMessagesForLoop, { sourceServerName: this.context.sourceServerName });
           const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
 
           if (isError) {
@@ -1326,6 +1446,38 @@ class StreamHandler {
         if (nativeTurn) appendReceipts(buildNativeToolMessages(nativeTurn.calls, archeryGroups), archeryGroups);
         else appendReceipts([await buildToolPayloadMessage(combinedArcheryGroups)], combinedArcheryGroups);
 
+        let archeryLoopCompacted = false;
+        {
+          const prevLen = currentMessagesForLoop.length;
+          const roundAnchorMsg = currentMessagesForLoop[roundStartIndex];
+          // 同轮 tool_loop 保持纯追加保 KV 缓存；backendCompaction 内部已对称剥离尾部 <system-reminder>
+          if (!backendCompactionDisabled) {
+            const bcLoop = await backendCompaction.compactInToolLoop({
+              messages: currentMessagesForLoop,
+              limit: budgetGuard?.limit || 1_000_000,
+              flowlock: Boolean(budgetGuard?.flowlock),
+              requestId: compactionRequestId,
+              sessionId: originalBody?.sessionId || originalBody?.conversationId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.sessionId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.topicId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.chatId || requestPreprocessorConfig?.tavernContext?.sessionId || '',
+              model: originalBody?.model,
+              apiUrl,
+              apiKey,
+              recursionDepth,
+              handoffReady: Boolean(this.context.handoffGate?.isReady?.()),
+              signal: abortController?.signal,
+            });
+            if (bcLoop?.changed && Array.isArray(bcLoop.messages)) {
+              archeryLoopCompacted = true;
+              currentMessagesForLoop = bcLoop.messages;
+            }
+          }
+          if (archeryLoopCompacted || currentMessagesForLoop.length !== prevLen) {
+            const anchoredIdx = roundAnchorMsg ? currentMessagesForLoop.indexOf(roundAnchorMsg) : -1;
+            roundStartIndex = anchoredIdx >= 0
+              ? anchoredIdx
+              : Math.max(0, Math.min(currentMessagesForLoop.length, roundStartIndex - Math.max(0, prevLen - currentMessagesForLoop.length)));
+          }
+        }
+
         if (!res.writableEnded && !res.destroyed) {
           try {
             if (archeryStatusSummaryItems.length > 0) {
@@ -1361,7 +1513,10 @@ class StreamHandler {
             signal: abortController.signal,
           },
           { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates,
-            noteLoopDispatch: noteLoopSend(archeryLoopBody, recursionDepth + 2) }
+            noteLoopDispatch: noteLoopSend(archeryLoopBody, recursionDepth + 2),
+            continuityTrace: activeContinuity,
+            continuityHop: { hop: recursionDepth + 2, phase: 'tool' },
+            onDispatch: makeBackendDispatchObserver(archeryLoopBody, 'tool_loop', recursionDepth + 2) }
         );
 
         if (nextAiAPIResponse.ok) {
@@ -1386,6 +1541,7 @@ class StreamHandler {
           continue;
         }
         if (!nextAiAPIResponse.ok) {
+          settleStreamTurn(nextAiAPIResponse, null, 'http_error', `http_${nextAiAPIResponse.status}`);
           await streamUpstreamErrorAndEnd(res, nextAiAPIResponse, originalBody?.model, 'Async Tool Loop');
           completed = false;
           break; // 异步工具错误后的上游失败，不得当作正常工具终结轮。
@@ -1423,7 +1579,7 @@ class StreamHandler {
       loopKeepAliveTimer.unref?.();
       let toolResults;
       try {
-        toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForLoop, { sourceServerName: this.context.sourceServerName });
+          toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForLoop, { sourceServerName: this.context.sourceServerName });
       } catch (toolExecErr) {
         clearInterval(loopKeepAliveTimer);
         throw toolExecErr;
@@ -1477,7 +1633,16 @@ class StreamHandler {
       }
 
       // RAG 保留原表示，与发给模型的内容块分开。
-      if (RAGMemoRefresh) {
+      // CCE v2 方案 C（tail_ephemeral / freezeRagInToolLoop）：同轮多跳工具循环内冻结当轮 RAG，吃满前缀缓存。
+      const freezeRagInToolLoop = Boolean(
+        activeContinuity?.config?.features?.sessionSurface === true
+        && (
+          activeContinuity?.config?.sessionSurface?.freezeRagInToolLoop === true
+          || activeContinuity?.config?.sessionSurface?.ragMode === 'tail_ephemeral'
+          || activeContinuity?.config?.sessionSurface?.ragMode === 'epoch_delta_replay'
+        )
+      );
+      if (RAGMemoRefresh && !freezeRagInToolLoop) {
         const toolResultsTextForRAG = JSON.stringify([
           ...toolResults.flatMap(result => result.content), ...archeryErrorContents
         ], (k, v) =>
@@ -1486,7 +1651,11 @@ class StreamHandler {
         currentMessagesForLoop = await _refreshRagBlocksIfNeeded(currentMessagesForLoop, {
           lastAiMessage: currentAIContentForLoop,
           toolResultsText: toolResultsTextForRAG
-        }, pluginManager, DEBUG_MODE);
+        }, pluginManager, DEBUG_MODE, {
+          deltaEnabled: Boolean(activeContinuity?.config?.features?.memoryDelta === true),
+          receipts,
+          continuityTrace: activeContinuity,
+        });
       }
 
       const modelResultGroups = [
@@ -1500,6 +1669,38 @@ class StreamHandler {
       ];
       if (nativeTurn) appendReceipts(buildNativeToolMessages(nativeTurn.calls, modelResultGroups), modelResultGroups);
       else appendReceipts([await buildToolPayloadMessage(modelResultGroups, maybeTranslateToolPayloadMedia)], modelResultGroups);
+
+      let normalLoopCompacted = false;
+      {
+        const prevLen = currentMessagesForLoop.length;
+        const roundAnchorMsg = currentMessagesForLoop[roundStartIndex];
+        // 同轮 tool_loop 保持纯追加保 KV 缓存；backendCompaction 内部已对称剥离尾部 <system-reminder>
+        if (!backendCompactionDisabled) {
+          const bcLoop = await backendCompaction.compactInToolLoop({
+            messages: currentMessagesForLoop,
+            limit: budgetGuard?.limit || 1_000_000,
+            flowlock: Boolean(budgetGuard?.flowlock),
+            requestId: compactionRequestId,
+            sessionId: originalBody?.sessionId || originalBody?.conversationId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.sessionId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.topicId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.chatId || requestPreprocessorConfig?.tavernContext?.sessionId || '',
+            model: originalBody?.model,
+            apiUrl,
+            apiKey,
+            recursionDepth,
+            handoffReady: Boolean(this.context.handoffGate?.isReady?.()),
+            signal: abortController?.signal,
+          });
+          if (bcLoop?.changed && Array.isArray(bcLoop.messages)) {
+            normalLoopCompacted = true;
+            currentMessagesForLoop = bcLoop.messages;
+          }
+        }
+        if (normalLoopCompacted || currentMessagesForLoop.length !== prevLen) {
+          const anchoredIdx = roundAnchorMsg ? currentMessagesForLoop.indexOf(roundAnchorMsg) : -1;
+          roundStartIndex = anchoredIdx >= 0
+            ? anchoredIdx
+            : Math.max(0, Math.min(currentMessagesForLoop.length, roundStartIndex - Math.max(0, prevLen - currentMessagesForLoop.length)));
+        }
+      }
 
       if (!res.writableEnded && !res.destroyed) {
         try {
@@ -1532,13 +1733,17 @@ class StreamHandler {
             signal: abortController.signal,
           },
           { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates,
-            noteLoopDispatch: noteLoopSend(loopBody, recursionDepth + 2) }
+            noteLoopDispatch: noteLoopSend(loopBody, recursionDepth + 2),
+            continuityTrace: activeContinuity,
+            continuityHop: { hop: recursionDepth + 2, phase: 'tool' },
+            onDispatch: makeBackendDispatchObserver(loopBody, 'tool_loop', recursionDepth + 2) }
         );
       } finally {
         clearInterval(loopKeepAliveTimer);
       }
 
       if (!nextAiAPIResponse.ok) {
+        settleStreamTurn(nextAiAPIResponse, null, 'http_error', `http_${nextAiAPIResponse.status}`);
         await streamUpstreamErrorAndEnd(res, nextAiAPIResponse, originalBody?.model, 'Normal Tool Loop');
         completed = false;
         break;
@@ -1602,9 +1807,11 @@ class StreamHandler {
         });
       } catch (e) { }
     }
+    const finalCompleted = completed && !abortController?.signal.aborted && !res.destroyed;
+    const finalAiText = oneRingAssistantTurnParts.join('\n');
     return {
-      completed: completed && !abortController?.signal.aborted && !res.destroyed,
-      aiText: oneRingAssistantTurnParts.join('\n')
+      completed: finalCompleted,
+      aiText: finalAiText
     };
   }
 }

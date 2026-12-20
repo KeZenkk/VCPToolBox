@@ -18,6 +18,8 @@ const https = require('https');
 const finalContextStore = require('./finalContextStore.js');
 const { withStreamUsage } = require('./streamUsageOption.js');
 const { normalizeChatOptions } = require('./geminiContextImages.js');
+const backendCompaction = require('./backendCompaction/index.js');
+const contextContinuity = require('./contextContinuity');
 
 // 多模态配置真相源（JSON 优先 + 热更新），用于在请求时动态拉取 MultiModalForceTranslateModels
 let multiModalConfigStore = null;
@@ -500,7 +502,7 @@ async function fetchWithRetry(
   url,
   options,
   { retries = 3, delay = 1000, debugMode = false, onRetry = null, connectionTimeout = 900000, modelFallbackCandidates = null, timelineTrace,
-    noteLoopDispatch = null } = {},
+    noteLoopDispatch = null, onDispatch = null, continuityTrace = null, continuityHop = null, providerAffinity = null } = {},
 ) {
   const { default: fetch } = await import('node-fetch');
   const maxAttempts = Math.max(
@@ -508,66 +510,149 @@ async function fetchWithRetry(
     Array.isArray(modelFallbackCandidates) ? modelFallbackCandidates.length : 0
   );
   let previousModel;
-  let attemptOptions;
+  let baseAttemptOptions;
+  let lastContinuityTicket = null;
+  const activeContinuity = continuityTrace?.enabled ? continuityTrace : null;
+  const activeAffinity = providerAffinity || activeContinuity?.providerAffinity || null;
+  const affinityController = activeAffinity?.enabled === true && activeAffinity?.controller
+    ? activeAffinity.controller
+    : null;
   for (let i = 0; i < maxAttempts; i++) {
     const model = modelFallbackCandidates?.[Math.min(i, modelFallbackCandidates.length - 1)];
-    if (!attemptOptions || model !== previousModel) {
+    if (!baseAttemptOptions || model !== previousModel) {
       options.signal?.throwIfAborted();
       // Always branch from the original context when switching fallback models.
       // Preparation errors are local: do not retry them as network failures.
-      attemptOptions = await normalizeChatOptions(
+      baseAttemptOptions = await normalizeChatOptions(
         applyModelFallbackForAttempt(options, modelFallbackCandidates, i, debugMode), model
       );
       previousModel = model;
     }
-    // 为每次尝试创建独立的中止控制器，用于超时保护
-    const attemptController = new AbortController();
+    const externalSignal = options.signal;
     let didTimeout = false;
     let attempt;
-    const externalSignal = options.signal;
+    let currentTicket = null;
 
-    // 将外部中止信号转发给本次尝试的控制器
-    let removeExternalListener = null;
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+    const dispatchOnce = async (dispatchOptions, hopMeta) => {
+      const attemptController = new AbortController();
+      didTimeout = false;
+      let removeExternalListener = null;
+      if (externalSignal) {
+        if (externalSignal.aborted) {
+          throw Object.assign(new Error('The operation was aborted.'), { name: 'AbortError' });
+        }
+        const forwardAbort = () => attemptController.abort();
+        externalSignal.addEventListener('abort', forwardAbort, { once: true });
+        removeExternalListener = () => externalSignal.removeEventListener('abort', forwardAbort);
       }
-      const forwardAbort = () => attemptController.abort();
-      externalSignal.addEventListener('abort', forwardAbort, { once: true });
-      removeExternalListener = () => externalSignal.removeEventListener('abort', forwardAbort);
-    }
-
-    // 设置连接超时
-    const timeoutId = connectionTimeout > 0
-      ? setTimeout(() => { didTimeout = true; attemptController.abort(); }, connectionTimeout)
-      : null;
-
-    const cleanup = () => {
-      if (timeoutId) clearTimeout(timeoutId);
-      if (removeExternalListener) removeExternalListener();
+      const timeoutId = connectionTimeout > 0
+        ? setTimeout(() => { didTimeout = true; attemptController.abort(); }, connectionTimeout)
+        : null;
+      const cleanup = () => {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (removeExternalListener) removeExternalListener();
+      };
+      try {
+        attempt = timelineTrace?.nextAttempt();
+        timelineTrace?.emit('upstream_fetch_started', { attempt });
+        // 断点压缩：存档要复用实际发出的模型和请求体（见 vcpLoop/breakpointCompaction.js）。
+        noteLoopDispatch?.(model, dispatchOptions.body);
+        const attemptModelForTelemetry = Array.isArray(modelFallbackCandidates) && modelFallbackCandidates.length > 0
+          ? modelFallbackCandidates[Math.min(i, modelFallbackCandidates.length - 1)]
+          : '';
+        let parsedBodyForTelemetry = null;
+        let parsedBodyComputed = false;
+        const getParsedBodyOnce = () => {
+          if (!parsedBodyComputed) {
+            parsedBodyComputed = true;
+            if (typeof dispatchOptions.body === 'string') {
+              try { parsedBodyForTelemetry = JSON.parse(dispatchOptions.body); } catch { parsedBodyForTelemetry = null; }
+            }
+          }
+          return parsedBodyForTelemetry;
+        };
+        if (typeof onDispatch === 'function') {
+          try {
+            onDispatch(attemptModelForTelemetry || '', getParsedBodyOnce(), { attempt: i, url });
+          } catch { /* 遥测采集绝不阻断主请求 */ }
+        }
+        currentTicket = null;
+        if (activeContinuity) {
+          try {
+            currentTicket = activeContinuity.dispatched(hopMeta, {
+              model: attemptModelForTelemetry || undefined,
+              routeScope: url,
+              body: typeof dispatchOptions.body === 'string' ? dispatchOptions.body : undefined,
+              parsed: parsedBodyComputed ? parsedBodyForTelemetry : undefined,
+            });
+            lastContinuityTicket = currentTicket;
+          } catch { /* CCE 观测绝不阻断主请求 */ }
+        }
+        const resp = await fetch(url, {
+          ...dispatchOptions,
+          agent: getFetchAgent, // 注入防御性长连接池
+          signal: attemptController.signal,
+        });
+        if (activeContinuity && currentTicket) {
+          try { activeContinuity.bindResponse(resp, currentTicket); } catch { /* ignore */ }
+        }
+        // 容灾链在重试时会换模型：把这次实际请求的模型记在响应上，用量校准和渠道记忆按它归属。
+        if (Array.isArray(modelFallbackCandidates) && modelFallbackCandidates.length > 0) {
+          const attemptModel = modelFallbackCandidates[Math.min(i, modelFallbackCandidates.length - 1)];
+          if (attemptModel) {
+            try { Object.defineProperty(resp, 'vcpAttemptModel', { value: attemptModel, configurable: true }); } catch (_) { }
+          }
+        }
+        if (timelineTrace) {
+          timelineTrace.responses.set(resp, attempt);
+          timelineTrace.emit('upstream_headers_received', { attempt, status: resp.status });
+        }
+        return resp;
+      } finally {
+        cleanup();
+      }
     };
 
     try {
-      attempt = timelineTrace?.nextAttempt();
-      timelineTrace?.emit('upstream_fetch_started', { attempt });
-      // 断点压缩：存档要复用实际发出的模型和请求体（见 vcpLoop/breakpointCompaction.js）。
-      noteLoopDispatch?.(modelFallbackCandidates?.[Math.min(i, modelFallbackCandidates.length - 1)], attemptOptions.body);
-      const response = await fetch(url, {
-        ...attemptOptions,
-        agent: getFetchAgent, // 注入防御性长连接池
-        signal: attemptController.signal,
-      });
-      cleanup();
-      // 容灾链在重试时会换模型：把这次实际请求的模型记在响应上，用量校准和渠道记忆按它归属。
-      if (Array.isArray(modelFallbackCandidates) && modelFallbackCandidates.length > 0) {
-        const attemptModel = modelFallbackCandidates[Math.min(i, modelFallbackCandidates.length - 1)];
-        if (attemptModel) {
-          try { Object.defineProperty(response, 'vcpAttemptModel', { value: attemptModel, configurable: true }); } catch (_) { }
+      const affinityResult = affinityController
+        ? affinityController.apply(url, baseAttemptOptions, {
+            model: model || undefined,
+            identity: activeAffinity.identity,
+            enabled: true,
+          })
+        : { options: baseAttemptOptions, applied: false, injectedFields: [], channelKey: null };
+      const initialHopMeta = i === 0
+        ? (continuityHop || { hop: 1, phase: 'initial' })
+        : {
+            ...(continuityHop || { hop: 1 }),
+            phase: 'retry',
+            retryOf: lastContinuityTicket?.attemptId || continuityHop?.retryOf || null,
+          };
+      let response = await dispatchOnce(affinityResult.options, initialHopMeta);
+
+      // P1-A：仅当本次确实由 CCE 注入且上游 400 拒绝亲和字段时，记忆不支持渠道并剥离 CCE 注入字段后仅重试一次。
+      if (
+        affinityController &&
+        affinityResult.applied &&
+        response.status === 400 &&
+        await affinityController.isRejection(response)
+      ) {
+        affinityController.markUnsupported(affinityResult.channelKey);
+        const rejectedTicket = currentTicket;
+        if (activeContinuity && rejectedTicket) {
+          try {
+            activeContinuity.settle(rejectedTicket, 'http_error', { reason: 'provider_affinity_rejected' });
+          } catch { /* ignore */ }
         }
-      }
-      if (timelineTrace) {
-        timelineTrace.responses.set(response, attempt);
-        timelineTrace.emit('upstream_headers_received', { attempt, status: response.status });
+        if (debugMode) {
+          console.warn(`[CCE Affinity] 上游拒绝亲和参数 (${affinityResult.injectedFields.join(',')})，已记忆并剥离重发 (channel=${affinityResult.channelId || 'unknown'})`);
+        }
+        const strippedOptions = affinityController.stripInjected(affinityResult.options, affinityResult.injectedFields);
+        response = await dispatchOnce(strippedOptions, {
+          ...(continuityHop || { hop: 1 }),
+          phase: 'retry',
+          retryOf: rejectedTicket?.attemptId || null,
+        });
       }
 
       // 402 Payment Required：上游余额耗尽（如 MiniMax 的 insufficient balance 1008、
@@ -617,12 +702,22 @@ async function fetchWithRetry(
         if (onRetry) {
           await onRetry(i + 1, { status: response.status, message: retryMessage });
         }
+        if (activeContinuity && lastContinuityTicket) {
+          try {
+            activeContinuity.settle(lastContinuityTicket, 'http_error', { reason: `http_${response.status}` });
+          } catch { /* ignore */ }
+        }
         await new Promise(resolve => setTimeout(resolve, currentDelay));
         continue;
       }
       return response;
     } catch (error) {
-      cleanup();
+      if (activeContinuity && lastContinuityTicket) {
+        try {
+          const failOutcome = didTimeout ? 'timeout' : (externalSignal?.aborted || error?.name === 'AbortError') ? 'cancelled' : 'transport_error';
+          activeContinuity.settle(lastContinuityTicket, failOutcome);
+        } catch { /* ignore */ }
+      }
       if (attempt !== undefined) {
         const code = error?.code;
         const errorCode = typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : undefined;
@@ -708,7 +803,7 @@ function safeParseRagBlockMetadata(rawMetadata, debugMode = false) {
 }
 
 // 辅助函数：根据新上下文刷新对话历史中由真实 system 消息承载的 RAG 区块
-async function _refreshRagBlocksIfNeeded(messages, newContext, pluginManager, debugMode = false) {
+async function _refreshRagBlocksIfNeeded(messages, newContext, pluginManager, debugMode = false, options = {}) {
   const ragPlugin = pluginManager.messagePreprocessors?.get('RAGDiaryPlugin');
   // 检查插件是否存在且是否实现了refreshRagBlock方法
   if (!ragPlugin || typeof ragPlugin.refreshRagBlock !== 'function') {
@@ -718,9 +813,16 @@ async function _refreshRagBlocksIfNeeded(messages, newContext, pluginManager, de
     return messages;
   }
 
-  // 创建消息数组的深拷贝以安全地进行修改
-  const newMessages = JSON.parse(JSON.stringify(messages));
+  const deltaEnabled = options?.deltaEnabled === true;
+  const receipts = options?.receipts || null;
+  const continuityTrace = options?.continuityTrace || null;
+
+  // 创建消息数组的深拷贝以安全地进行修改（增量模式仅在确需原地重写时拷贝）
+  let newMessages = deltaEnabled ? messages : JSON.parse(JSON.stringify(messages));
+  let copiedForRewrite = !deltaEnabled;
   let hasRefreshed = false;
+  const pendingDeltaMessages = [];
+  const ragDecisions = [];
 
   // metadata 只接受 JSON 对象，避免误匹配源码示例、正则模板和未渲染占位符。
   const ragBlockRegex = /<!-- VCP_RAG_BLOCK_START\s+(\{[\s\S]*?\})\s+-->([\s\S]*?)<!-- VCP_RAG_BLOCK_END -->/g;
@@ -738,18 +840,14 @@ async function _refreshRagBlocksIfNeeded(messages, newContext, pluginManager, de
         continue;
       }
 
-      // 使用 replace 的回调函数模式来处理异步逻辑通常比较麻烦
-      // 所以我们先收集所有匹配项，然后串行处理替换
       const matches = [...messageContent.matchAll(ragBlockRegex)];
 
       if (matches.length > 0) {
         if (debugMode) console.log(`[VCP Refresh] 消息[${i}]中发现 ${matches.length} 个 RAG 区块，准备刷新...`);
-
-        // 我们从后往前替换，这样替换操作不会影响前面匹配项的索引位置（虽然 replace(str) 不依赖索引，但这是一个好习惯）
-        // 这里为了简单，我们直接构建一个新的 content 字符串或使用 split/join 策略
+        let messageModifiedInPlace = false;
 
         for (const match of matches) {
-          const fullMatchString = match[0]; // 完整的 ... const metadataJson = match[1];    // 第一个捕获组：元数据 JSON
+          const fullMatchString = match[0];
           const metadataJson = match[1];
 
           try {
@@ -764,18 +862,18 @@ async function _refreshRagBlocksIfNeeded(messages, newContext, pluginManager, de
 
             // V4.0: Find the last *true* user message to use as the original query
             let originalUserQuery = '';
-            // Search backwards from the message *before* the one containing the RAG block
             for (let j = i - 1; j >= 0; j--) {
               const prevMsg = newMessages[j];
               if (prevMsg.role === 'user' && typeof prevMsg.content === 'string' &&
                 !prevMsg.content.startsWith('<!-- VCP_TOOL_PAYLOAD -->') &&
+                !prevMsg.content.startsWith('<!-- VCP_RAG_DELTA ') &&
                 !prevMsg.content.startsWith('[系统提示:]') &&
                 !prevMsg.content.startsWith('[系统邀请指令:]') &&
                 !messageProcessor.isMetaThinkingV3Message(prevMsg)
               ) {
                 originalUserQuery = prevMsg.content;
                 if (debugMode) console.log(`[VCP Refresh] Found original user query for refresh at index ${j}.`);
-                break; // Found it, stop searching
+                break;
               }
             }
             if (!originalUserQuery && debugMode) {
@@ -785,21 +883,65 @@ async function _refreshRagBlocksIfNeeded(messages, newContext, pluginManager, de
             // 调用 RAG 插件的刷新接口, now with originalUserQuery
             const newBlock = await ragPlugin.refreshRagBlock(metadata, newContext, originalUserQuery);
 
-            // 🟢 改进点4：关键修复！使用回调函数进行替换，防止 newBlock 中的 "$" 符号被解析为正则特殊字符
-            // 这是一个极其常见的 Bug，导致包含 $ 的内容（如公式、代码）替换失败或乱码
-            messageContent = messageContent.replace(fullMatchString, () => newBlock);
+            if (deltaEnabled) {
+              const decision = contextContinuity.planRagBlockProjection({
+                messages: newMessages,
+                oldBlock: fullMatchString,
+                newBlock,
+                oldMetadata: metadata,
+                deltaEnabled: true,
+              });
+              ragDecisions.push(decision.disposition);
+              if (decision.disposition === 'unchanged' || decision.disposition === 'deferred_unpaired') {
+                continue;
+              }
+              if (decision.disposition === 'delta_append' && decision.message) {
+                pendingDeltaMessages.push(decision.message);
+                hasRefreshed = true;
+                continue;
+              }
+              // required_rewrite: 仅在此处按需深拷贝并原地替换真实 system 消息
+              if (!copiedForRewrite) {
+                newMessages = JSON.parse(JSON.stringify(newMessages));
+                copiedForRewrite = true;
+              }
+            }
 
+            // 🟢 改进点4：关键修复！使用回调函数进行替换，防止 newBlock 中的 "$" 符号被解析为正则特殊字符
+            messageContent = messageContent.replace(fullMatchString, () => newBlock);
+            messageModifiedInPlace = true;
             hasRefreshed = true;
 
           } catch (e) {
             console.error("[VCP Refresh] 刷新 RAG 区块失败:", e.message);
             if (debugMode) console.error(e);
-            // 出错时保持原样，不中断流程
           }
         }
-        newMessages[i].content = messageContent;
+        if (messageModifiedInPlace) {
+          newMessages[i].content = messageContent;
+        }
       }
     }
+  }
+
+  if (deltaEnabled && pendingDeltaMessages.length > 0) {
+    newMessages = contextContinuity.applyRagDeltaMessages(newMessages, pendingDeltaMessages, receipts);
+  }
+  if (continuityTrace?.enabled && ragDecisions.length > 0) {
+    try {
+      continuityTrace.recordPlan?.({
+        disposition: ragDecisions.includes('required_rewrite')
+          ? 'required_rewrite'
+          : ragDecisions.includes('deferred_unpaired')
+            ? 'deferred_unpaired'
+            : ragDecisions.includes('delta_append')
+              ? 'delta_append'
+              : 'unchanged',
+        reasons: ragDecisions.includes('required_rewrite') ? ['required_rewrite'] : [],
+        prefixPreserved: !ragDecisions.includes('required_rewrite'),
+        replanned: ragDecisions.includes('required_rewrite'),
+      });
+    } catch { /* ignore */ }
   }
 
   if (hasRefreshed && debugMode) {
@@ -917,8 +1059,40 @@ class ChatCompletionHandler {
     const requestPreprocessorConfig = vcpchatExtensions
       ? { vcpchatExtensions }
       : {};
+    const backendCompactionControl = backendCompaction.resolveRequestCompactionControl({
+      vcpchatExtensions,
+      headers: req.headers,
+    });
+    const backendCompactionDisabled = backendCompactionControl.disabled;
+    const compactionRequestId = backendCompaction.resolveCompactionRequestId({
+      requestId: req.body?.requestId,
+      messageId: req.body?.messageId,
+      fallbackId: id,
+    });
+    requestPreprocessorConfig.backendCompactionRequestId = compactionRequestId;
+    if (backendCompactionDisabled) {
+      requestPreprocessorConfig.backendCompactionDisabled = true;
+      if (DEBUG_MODE) {
+        console.log(`[BackendCompaction] 请求级快速开关绕过本次压缩: source=${backendCompactionControl.source}`);
+      }
+    }
     // 请求独享，PluginManager 浅拷贝配置时仍保留此对象引用。
+    const requestedModelName = originalBody.model || null;
+    const explicitSourceHeader = typeof req.headers?.['x-vcp-source'] === 'string' ? req.headers['x-vcp-source'].trim().toLowerCase() : '';
+    const initialRequestSource = explicitSourceHeader || (isAgentDelegation(req) ? 'delegation' : 'chat');
+    const explicitFlowlockSignal = Boolean(
+      vcpchatExtensions?.requestContext?.flowlock === true ||
+      req.headers?.['x-vcp-flowlock'] === '1'
+    );
     requestPreprocessorConfig.tavernInteraction = {};
+    requestPreprocessorConfig.tavernContext = {
+      phase: 'turn_start',
+      requestId: id || null,
+      model: requestedModelName,
+      requestedModel: requestedModelName,
+      source: initialRequestSource,
+      isFlowlock: explicitFlowlockSignal,
+    };
     const isOriginalRequestStreaming = originalBody.stream === true;
     const responseCacheKey = this.responseReplayCache.buildKey(toolScope ? `${clientIp}:${toolScope.sourceServerId}` : clientIp, id);
 
@@ -932,6 +1106,80 @@ class ChatCompletionHandler {
       model: originalBody.model, requestId: id, chat: vcpchatExtensions?.loopCompaction, prompt: loopCompactionPrompt,
     });
     loopCompaction?.noteRequestIn(originalBody.messages);
+
+    // CCE P0a 旁路观察 Trace：off 模式返回冻结 NOOP_TRACE，独立于 backendCompactionDisabled
+    const continuityEngine = this.config?.contextContinuity || contextContinuity.getDefaultEngine();
+    // P4b: 双端协议信封协商解析（仅在 vcpchatExtensions.contextContinuity 存在时触发；始终在上游前剥离）
+    let cceProtocolState = null;
+    let cceSessionScope = null;
+    let ccePendingCandidateRef = null;
+    try {
+      if (continuityEngine && typeof continuityEngine.parseClientEnvelope === 'function') {
+        const parsedEnv = continuityEngine.parseClientEnvelope(vcpchatExtensions);
+        if (parsedEnv && parsedEnv.accepted && parsedEnv.envelope) {
+          cceProtocolState = parsedEnv.envelope;
+          const engCfg = typeof continuityEngine.getConfig === 'function' ? continuityEngine.getConfig() : null;
+          if (engCfg?.features?.sessionSurface === true) {
+            const reqCtx = vcpchatExtensions?.requestContext || {};
+            cceSessionScope = contextContinuity.computeSessionScope({
+              userScope: reqCtx.userScope || '',
+              agent: reqCtx.agentName || reqCtx.agentId || '',
+              sessionIdentity: cceProtocolState.topicRef,
+              branch: cceProtocolState.branchRef,
+            });
+            if (cceSessionScope) {
+              // 遗忘与删改撤权必须在任何投影前立即生效，不随后续推理失败回滚
+              if (typeof continuityEngine.syncForgetRules === 'function') {
+                continuityEngine.syncForgetRules(cceSessionScope, cceProtocolState.forgetRules || []);
+              } else {
+                for (const rule of cceProtocolState.forgetRules || []) {
+                  continuityEngine.forgetTopicMemory({
+                    sessionScope: cceSessionScope,
+                    targetRef: rule.targetRef,
+                    kind: rule.kind,
+                    reason: rule.reason,
+                  });
+                }
+              }
+              for (const inv of cceProtocolState.invalidations || []) {
+                continuityEngine.revokeSessionMemory({
+                  sessionScope: cceSessionScope,
+                  affectedRefs: inv.affectedRefs.length > 0 ? inv.affectedRefs : null,
+                  reason: inv.reason,
+                });
+              }
+            }
+          }
+        }
+      }
+    } catch { /* CCE v2 协议协调绝不阻断主请求 */ }
+    const continuityTrace = continuityEngine && typeof continuityEngine.begin === 'function'
+      ? continuityEngine.begin({
+          sessionId:
+            req.body?.sessionId ||
+            req.body?.conversationId ||
+            vcpchatExtensions?.requestContext?.sessionId ||
+            vcpchatExtensions?.requestContext?.conversationId ||
+            vcpchatExtensions?.requestContext?.topicId ||
+            vcpchatExtensions?.requestContext?.chatId ||
+            null,
+          conversationId: req.body?.conversationId || null,
+          userScope: vcpchatExtensions?.requestContext?.userScope || null,
+          agent:
+            vcpchatExtensions?.requestContext?.agentName ||
+            vcpchatExtensions?.requestContext?.agentId ||
+            null,
+          branch: req.body?.branch || vcpchatExtensions?.requestContext?.branch || null,
+          route: apiUrl || null,
+          model: requestedModelName,
+          isAux: Boolean(
+            vcpchatExtensions?.requestContext?.aux === true
+            || explicitSourceHeader === 'aux'
+            || explicitSourceHeader === 'summary'
+            || explicitSourceHeader === 'title'
+          ),
+        })
+      : contextContinuity.NOOP_TRACE;
 
     const abortController = new AbortController();
     const handoffGate = createHandoffGate(abortController.signal);
@@ -1130,17 +1378,27 @@ class ChatCompletionHandler {
         }
       }
 
-      // --- VCPTavern 优先处理 ---
-      // 在任何变量替换之前，首先运行 VCPTavern 来注入预设内容
+      // --- VCPTavern 优先处理（第一段显式消化：变量替换前） ---
+      // 仅当顶层前导 system 直接写有 {{VCPTavern::...}} / [[VCPTavern::...]] 时才进入插件，否则 O(1) 原引用短路跳过
+      const activeContinuityStage = continuityTrace?.enabled ? continuityTrace : null;
+      const orderedPipelineForTrace = Array.isArray(pluginManager.preprocessorOrder)
+        ? pluginManager.preprocessorOrder
+        : Array.from(pluginManager.messagePreprocessors.keys());
+      if (activeContinuityStage) {
+        try {
+          activeContinuityStage.setPipelineRevision(
+            contextContinuity.computePipelineRevision(orderedPipelineForTrace),
+          );
+        } catch { /* CCE 观测绝不阻断主管线 */ }
+      }
       const tavernRoles = require('./context/tavernRoles').createTavernRoles();
       let tavernProcessedMessages = originalBody.messages;
       if (pluginManager.messagePreprocessors.has('VCPTavern')) {
-        if (DEBUG_MODE) console.log(`[Server] Calling priority message preprocessor: VCPTavern`);
-        try {
-          tavernProcessedMessages = await pluginManager.executeMessagePreprocessor('VCPTavern', originalBody.messages, { ...requestPreprocessorConfig, registerTavernRole: tavernRoles.register });
-        } catch (pluginError) {
-          console.error(`[Server] Error in priority preprocessor VCPTavern:`, pluginError);
-        }
+        activeContinuityStage?.stage('VCPTavern', 0, 'in', originalBody.messages);
+        tavernProcessedMessages = await pluginManager.processMessages('VCPTavern', originalBody.messages, { ...requestPreprocessorConfig, registerTavernRole: tavernRoles.register });
+        activeContinuityStage?.stage('VCPTavern', 0, 'out', tavernProcessedMessages);
+      } else {
+        activeContinuityStage?.stage('VCPTavern', 0, 'skip', null);
       }
 
       // --- 语义模型路由：在变量替换前确定真实后端模型 ---
@@ -1290,16 +1548,23 @@ class ChatCompletionHandler {
       const selectedMediaProcessor = pluginManager.messagePreprocessors.has('MultiModalProcessor')
         ? 'MultiModalProcessor'
         : 'ImageProcessor';
-      const orderedPipeline = Array.isArray(pluginManager.preprocessorOrder)
-        ? pluginManager.preprocessorOrder
-        : Array.from(pluginManager.messagePreprocessors.keys());
+      const orderedPipeline = orderedPipelineForTrace;
+
+      const stageOrdinals = new Map();
+      const nextStageOrdinal = (stageName) => {
+        const cur = stageOrdinals.get(stageName) || 0;
+        stageOrdinals.set(stageName, cur + 1);
+        return cur;
+      };
 
       for (const name of orderedPipeline) {
         throwIfRequestAborted();
         if (name === 'VCPTavern') continue;
+        const stageOrdinal = nextStageOrdinal(name);
 
         if (name === STATIC_PLACEHOLDER_INJECTION_STAGE) {
           if (DEBUG_MODE) console.log('[Server] Injecting static/hybrid/distributed plugin placeholders.');
+          activeContinuityStage?.stage(name, stageOrdinal, 'in', processedMessages);
           processedMessages = await messageProcessor.injectStaticPluginPlaceholdersInMessages(
             processedMessages,
             {
@@ -1307,27 +1572,39 @@ class ChatCompletionHandler {
               messages: processedMessages
             }
           );
+          activeContinuityStage?.stage(name, stageOrdinal, 'out', processedMessages);
           continue;
         }
 
         if (name === 'ImageProcessor' || name === 'MultiModalProcessor') {
-          if (!shouldProcessMedia || name !== selectedMediaProcessor) continue;
+          if (!shouldProcessMedia || name !== selectedMediaProcessor) {
+            activeContinuityStage?.stage(name, stageOrdinal, 'skip', null);
+            continue;
+          }
         }
 
-        if (!pluginManager.messagePreprocessors.has(name)) continue;
+        if (!pluginManager.messagePreprocessors.has(name)) {
+          activeContinuityStage?.stage(name, stageOrdinal, 'skip', null);
+          continue;
+        }
 
         if (DEBUG_MODE) console.log(`[Server] Calling message preprocessor: ${name}`);
+        activeContinuityStage?.stage(name, stageOrdinal, 'in', processedMessages);
         try {
           processedMessages = await pluginManager.executeMessagePreprocessor(
             name,
             processedMessages,
             requestPreprocessorConfig
           );
+          activeContinuityStage?.stage(name, stageOrdinal, 'out', processedMessages);
         } catch (pluginError) {
           if (pluginError?.name === 'AbortError' || abortController.signal.aborted) {
+            activeContinuityStage?.stage(name, stageOrdinal, 'error', processedMessages);
             throwIfRequestAborted();
             throw pluginError;
           }
+          // 传入当前 processedMessages 以便检出“原地修改后再抛错”
+          activeContinuityStage?.stage(name, stageOrdinal, 'error', processedMessages);
           console.error(`[Server] Error in preprocessor ${name}:`, pluginError);
         }
       }
@@ -1382,6 +1659,7 @@ class ChatCompletionHandler {
       // --- 角色分割处理 (Role Divider) - 最终阶段 ---
       if (enableRoleDivider) {
         if (DEBUG_MODE) console.log('[Server] Applying Role Divider processing (Final Stage)...');
+        activeContinuityStage?.stage('RoleDivider', 0, 'in', processedMessages);
         // skipCount: 1 to exclude the initial SystemPrompt from splitting
         processedMessages = roleDivider.process(processedMessages, {
           ignoreList: roleDividerIgnoreList,
@@ -1390,32 +1668,74 @@ class ChatCompletionHandler {
           removeDisabledTags: roleDividerRemoveDisabledTags,
           skipCount: 1
         });
+        activeContinuityStage?.stage('RoleDivider', 0, 'out', processedMessages);
         if (DEBUG_MODE) await writeDebugLog('LogAfterFinalRoleDivider', processedMessages);
       }
 
+      const projectOutbound = projectToolBatchForUpstream;
       // --- 出站前预算：压缩与裁剪 ---
       // 所有展开和拆分都已完成，这里量到的才是模型真正收到的体积。
       // 预算 = 请求里的 contextTokenLimit 与服务端硬上限取小；非法值（负数、非数字）视为没有。
+      const isFlowlockRequest = Boolean(
+        vcpchatExtensions?.requestContext?.flowlock === true ||
+        agentDelegation
+      );
+      if (isFlowlockRequest && Array.isArray(processedMessages)) {
+        contextBudget.markFlowlockMessages(processedMessages);
+      }
       const budgetGuard = contextBudget.createBudgetGuard({
         limit: contextTokenLimit,
         mode: agentDelegation ? 'enforce' : undefined,
         model: originalBody.model,
-        requestId: req.body.requestId || req.body.messageId || null
+        requestId: req.body.requestId || req.body.messageId || null,
+        flowlock: isFlowlockRequest
       });
+      // 第零步：纯后端文本相位段落级递归压缩（零前端依赖；Pass 1 0ms 指纹重放，Pass 2 双轨增量/递归合并，失败降级放行）
+      let tavernCompacted = false;
+      if (!backendCompactionDisabled && Array.isArray(processedMessages) && processedMessages.length > 0) {
+        activeContinuityStage?.stage('BackendCompaction', 0, 'in', processedMessages);
+        const beforeBackendCompaction = processedMessages;
+        const bcResult = await backendCompaction.compactBeforeUpstream({
+          messages: processedMessages,
+          limit: budgetGuard.limit || contextTokenLimit || 1_000_000,
+          flowlock: isFlowlockRequest,
+          requestId: compactionRequestId,
+          sessionId: req.body.sessionId || req.body.conversationId || vcpchatExtensions?.requestContext?.sessionId || vcpchatExtensions?.requestContext?.topicId || vcpchatExtensions?.requestContext?.chatId || '',
+          model: originalBody.model,
+          apiUrl,
+          apiKey,
+          signal: abortController.signal,
+        });
+        if (bcResult && bcResult.changed && Array.isArray(bcResult.messages)) {
+          tavernCompacted = true;
+          processedMessages = copyArrayMetadata(beforeBackendCompaction, bcResult.messages);
+          if (DEBUG_MODE || (bcResult.stats?.createdSpans?.length || 0) > 0) {
+            console.log(`[BackendCompaction] before_upstream 折叠生效: replayed=${bcResult.stats.replayedSpans?.length || 0}, created=${bcResult.stats.createdSpans?.length || 0}, tokens=${bcResult.stats.beforeTokens}->${bcResult.stats.afterTokens}`);
+          }
+        }
+        activeContinuityStage?.stage('BackendCompaction', 0, 'out', processedMessages);
+      }
       // Delegation already trimmed whole heartbeats; generic pruning could drop the original user task.
       const pruningEnabled = !agentDelegation && contextManager.isPruningEnabled();
+      let tavernSlimmedCount = 0;
+      let tavernPruned = false;
       if (budgetGuard.enforcing && Array.isArray(processedMessages)) {
         // 第一步（仅 enforce）：超预算时先把历史里较早的工具结果压成摘要（当前轮不动）。它们通常占了
         // 绝大部分体积，压掉之后多数请求就不需要删消息、也不需要拒绝了。
         // observe / off 不改写任何消息内容，即使服务端开了裁剪也一样。
-        const draftBody = () => ({ ...originalBody, messages: processedMessages });
+        const draftBody = (messages = processedMessages) => ({ ...originalBody, messages });
         const isOverBudget = () => budgetGuard.estimate(draftBody()) > budgetGuard.limit;
         if (isOverBudget()) {
           const slimmedMessages = copyArrayMetadata(processedMessages, processedMessages.slice());
           const beforeSlim = budgetGuard.estimate(draftBody());
-          const slimmedCount = contextBudget.slimToFit(slimmedMessages, undefined,
-            () => budgetGuard.estimate({ ...originalBody, messages: slimmedMessages }) > budgetGuard.limit);
+          const slimmedCount = contextBudget.slimToFit(
+            slimmedMessages,
+            undefined,
+            () => budgetGuard.estimate(draftBody(slimmedMessages)) > budgetGuard.limit,
+            { flowlock: isFlowlockRequest }
+          );
           if (slimmedCount > 0) {
+            tavernSlimmedCount = slimmedCount;
             processedMessages = slimmedMessages;
             console.warn(`[ContextBudget] 超预算，已压缩历史中 ${slimmedCount} 条消息里的工具结果: ${beforeSlim} -> ${budgetGuard.estimate(draftBody())} / ${budgetGuard.limit}`);
           }
@@ -1426,10 +1746,11 @@ class ChatCompletionHandler {
         const messagesBeforePrune = processedMessages;
         const prunedMessages = await contextManager.pruneMessagesSmart(
           processedMessages,
-          budgetGuard.messageBudget(originalBody),
+          Math.max(1, budgetGuard.messageBudget(originalBody)),
           DEBUG_MODE
         );
         if (prunedMessages !== messagesBeforePrune) {
+          tavernPruned = true;
           processedMessages = copyArrayMetadata(messagesBeforePrune, prunedMessages);
           if (DEBUG_MODE) console.log(`[ContextControl] 上下文已修剪: ${messagesBeforePrune.length} -> ${processedMessages.length} 条消息`);
         }
@@ -1465,7 +1786,29 @@ class ChatCompletionHandler {
       const willStreamResponse = isOriginalRequestStreaming;
       const nativeTools = resolveNativeVcpTools(originalBody, vcpchatExtensions, vcpToolUseForbidden);
       originalBody = nativeTools.body;
-      let finalUpstreamBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
+      const applyTavernOutbound = (body) => body;
+      const loopAppendEnabled = Boolean(
+        continuityTrace?.enabled
+        && continuityTrace?.config?.features?.loopAppend === true
+      );
+      const planOutbound = (body, planCtx = {}) => {
+        if (!loopAppendEnabled) return body;
+        const plan = contextContinuity.planOutboundRequest(body, {
+          enabled: true,
+          previousSnapshot: continuityTrace.lastAcceptedSnapshot || null,
+          baseRevision: continuityTrace.revision || 0,
+          modelFallbackCandidates: semanticModelFallbackCandidates,
+          blockBytes: continuityTrace.config?.diagnostics?.blockBytes,
+          maxScanBytesPerHop: continuityTrace.config?.diagnostics?.maxScanBytesPerHop,
+          ...planCtx,
+        });
+        continuityTrace.recordPlan?.(plan);
+        return plan.body;
+      };
+      let finalUpstreamBody = planOutbound(
+        applyTavernOutbound(projectOutbound({ ...originalBody, stream: willStreamResponse })),
+        { allowedTools: contextContinuity.extractToolNames(originalBody).set }
+      );
       // 断点压缩：新的一句也是断点。过压缩线就和首轮一起发存档；过等待线先等存档拼好再发，消息改了就重建首轮请求。
       const compactedAtStart = await loopCompaction?.atRequestStart({
         body: finalUpstreamBody, messages: originalBody.messages,
@@ -1474,7 +1817,199 @@ class ChatCompletionHandler {
       });
       throwIfRequestAborted();
       if (compactedAtStart) {
-        finalUpstreamBody = projectToolBatchForUpstream({ ...originalBody, stream: willStreamResponse });
+        throwIfRequestAborted();
+        finalUpstreamBody = planOutbound(
+          applyTavernOutbound(projectOutbound({ ...originalBody, stream: willStreamResponse })),
+          { reason: 'window_splice', allowedTools: contextContinuity.extractToolNames(originalBody).set }
+        );
+      }
+
+      let initialLoopMessages = originalBody.messages;
+
+      // CCE P3 跨轮 Ledger、语义绑定与记忆存在性协同（默认关闭；shadow 模式严格零改写请求体）
+      if (continuityTrace?.enabled && continuityTrace?.config?.features?.crossTurn === true) {
+        try {
+          const reqCtx = vcpchatExtensions?.requestContext || null;
+          const revokedIds = Array.isArray(reqCtx?.revokedEntryIds)
+            ? reqCtx.revokedEntryIds
+            : (Array.isArray(req.body?.revokedEntryIds) ? req.body.revokedEntryIds : null);
+          const explicitRevoke = Boolean(
+            reqCtx?.revokeMemory === true
+            || reqCtx?.historyDeleted === true
+            || req.body?.revokeMemory === true
+          );
+          const effectivePolicyRev = `p1:tools=${vcpToolUseForbidden ? '0' : '1'}:div=${enableRoleDivider ? '1' : '0'}`;
+          const ctHandle = continuityTrace.beginCrossTurn(finalUpstreamBody, {
+            model: finalUpstreamBody.model || originalBody.model,
+            route: apiUrl || null,
+            tools: finalUpstreamBody.tools,
+            functions: finalUpstreamBody.functions,
+            policyRevision: effectivePolicyRev,
+            projectionRevision: 'v1',
+            windowRebuilt: Boolean(tavernCompacted || tavernPruned),
+            revoke: explicitRevoke,
+            revokedEntryIds: revokedIds,
+          });
+          if (ctHandle && ctHandle.state !== 'BYPASS') {
+            const ctCfg = continuityTrace.config?.crossTurn;
+            const allowActiveDedupe = Boolean(
+              ctCfg?.enforcement === 'enforce'
+              && ctCfg?.ragDedupe === true
+              && ctHandle.state === 'APPEND'
+              && !explicitRevoke
+              && (!revokedIds || revokedIds.length === 0)
+            );
+            const stabilized = contextContinuity.stabilizeCrossTurnMemory({
+              messages: initialLoopMessages,
+              previousPresence: ctHandle.presenceSeed || null,
+              generation: ctHandle.nextGeneration || 1,
+              hop: 1,
+              ancestorMessageCount: ctHandle.state === 'REWIND' ? ctHandle.ancestorMessageCount : null,
+              windowRebuilt: Boolean(tavernCompacted || tavernPruned || ctHandle.state === 'REBASE'),
+              revokedEntryIds: revokedIds,
+              enforcement: allowActiveDedupe ? 'enforce' : 'shadow',
+              maxEntries: ctCfg?.maxPresencePerTrack,
+            });
+            if (allowActiveDedupe && stabilized && stabilized.changed && Array.isArray(stabilized.messages)) {
+              const candidateBody = applyTavernOutbound(
+                projectOutbound({ ...originalBody, messages: stabilized.messages, stream: willStreamResponse })
+              );
+              const checkedPlan = contextContinuity.planOutboundRequest(finalUpstreamBody, {
+                enabled: true,
+                candidateBody,
+                allowedTools: contextContinuity.extractToolNames(originalBody).set,
+                previousSnapshot: ctHandle.lastHopBaseline || null,
+                baseRevision: ctHandle.baseRevision || 0,
+                modelFallbackCandidates: semanticModelFallbackCandidates,
+                checkBudget: budgetGuard.enforcing
+                  ? (b) => budgetGuard.estimate(b) > budgetGuard.limit
+                  : null,
+                blockBytes: continuityTrace.config?.diagnostics?.blockBytes,
+                maxScanBytesPerHop: continuityTrace.config?.diagnostics?.maxScanBytesPerHop,
+              });
+              if (checkedPlan && checkedPlan.body === candidateBody) {
+                finalUpstreamBody = candidateBody;
+                initialLoopMessages = stabilized.messages;
+                continuityTrace.recordCrossTurnPresence(stabilized);
+              } else {
+                const shadowReconciled = contextContinuity.reconcileWindowPresence({
+                  messages: initialLoopMessages,
+                  previousPresence: ctHandle.presenceSeed || null,
+                  generation: ctHandle.nextGeneration || 1,
+                  hop: 1,
+                  windowRebuilt: Boolean(tavernCompacted || tavernPruned),
+                  revokedEntryIds: revokedIds,
+                  maxEntries: ctCfg?.maxPresencePerTrack,
+                });
+                continuityTrace.recordCrossTurnPresence(shadowReconciled);
+              }
+            } else {
+              continuityTrace.recordCrossTurnPresence(stabilized);
+            }
+          }
+        } catch { /* CCE 跨轮路径绝不阻断主请求 */ }
+      }
+
+      // CCE v2 ①：双端 SessionSurface RAG 原位继承、尾增投影与延迟 candidateRef 签发
+      // 仅在 features.sessionSurface === true 且客户端携带有效 v2 协议信封时生效；关闭时零介入
+      if (cceProtocolState && cceSessionScope && typeof continuityEngine?.getFragmentStore === 'function') {
+        try {
+          const engCfg = typeof continuityEngine.getConfig === 'function' ? continuityEngine.getConfig() : null;
+          if (engCfg?.features?.sessionSurface === true) {
+            const cceTrackScope = contextContinuity.computeTrackScope({
+              sessionScope: cceSessionScope,
+              routeScope: apiUrl || '',
+              model: finalUpstreamBody.model || requestedModelName || '',
+              projectionRevision: 'v2',
+              policyRevision: 'p1',
+            });
+            if (cceTrackScope) {
+              const fragStore = continuityEngine.getFragmentStore();
+              if (cceProtocolState.commitAck) {
+                fragStore.acknowledgeCommit({
+                  sessionScope: cceSessionScope,
+                  trackScope: cceTrackScope,
+                  commitAck: cceProtocolState.commitAck,
+                  responseAccepted: true,
+                });
+              }
+              let candidateEntries = [];
+              let surfaceProj = null;
+              if (typeof continuityEngine.projectSessionSurfaceRag === 'function') {
+                // 在未剥离 VCP_TOOL_BATCH 的 initialLoopMessages 上执行投影，再经同一出站管线构造 candidateBody：
+                // 1) 与客户端 anchors.contentHash 口径 100% 对齐；
+                // 2) 放行后同步给 ToolLoop 的 initialLoopMessages 保留完整 VCP_TOOL_BATCH 壳（兼顾 backendCompaction/breakpointCompaction），
+                //    并确保 Hop 1 与 Hop 2+ 在前缀 messages[0..k] 上 100% 字节同一、零回退。
+                surfaceProj = continuityEngine.projectSessionSurfaceRag({
+                  messages: initialLoopMessages,
+                  anchors: cceProtocolState.anchors || [],
+                  sessionScope: cceSessionScope,
+                  trackScope: cceTrackScope,
+                  allowMoveEphemeralTrayTail: true,
+                });
+                if (surfaceProj && Array.isArray(surfaceProj.candidateEntries)) {
+                  candidateEntries = surfaceProj.candidateEntries;
+                }
+                if (surfaceProj?.applied && Array.isArray(surfaceProj.messages)) {
+                  const candidateBody = applyTavernOutbound(
+                    projectOutbound({ ...originalBody, messages: surfaceProj.messages, stream: willStreamResponse })
+                  );
+                  const checkedPlan = contextContinuity.planOutboundRequest(finalUpstreamBody, {
+                    enabled: true,
+                    candidateBody,
+                    allowedTools: contextContinuity.extractToolNames(originalBody).set,
+                    previousSnapshot: null,
+                    baseRevision: cceProtocolState.baseRevision || 0,
+                    modelFallbackCandidates: semanticModelFallbackCandidates,
+                    checkBudget: budgetGuard.enforcing
+                      ? (b) => budgetGuard.estimate(b) > budgetGuard.limit
+                      : null,
+                    blockBytes: engCfg?.diagnostics?.blockBytes,
+                    maxScanBytesPerHop: engCfg?.diagnostics?.maxScanBytesPerHop,
+                  });
+                  if (checkedPlan && checkedPlan.body === candidateBody) {
+                    finalUpstreamBody = candidateBody;
+                    initialLoopMessages = surfaceProj.messages;
+                  }
+                }
+              }
+              const isTailEphemeralSurface = surfaceProj?.mode === 'tail_ephemeral';
+              if (!isTailEphemeralSurface || candidateEntries.length > 0) {
+                const cand = fragStore.prepareCandidate({
+                  sessionScope: cceSessionScope,
+                  trackScope: cceTrackScope,
+                  turnRef: cceProtocolState.turnRef,
+                  baseRevision: cceProtocolState.baseRevision,
+                  generation: cceProtocolState.windowGeneration,
+                  anchors: cceProtocolState.anchors,
+                  entries: candidateEntries,
+                });
+                if (cand && cand.prepared) {
+                  ccePendingCandidateRef = cand.candidateRef;
+                  if (
+                    cceProtocolState.capabilities.includes('header_candidate')
+                    && !res.headersSent
+                    && typeof res.setHeader === 'function'
+                  ) {
+                    const receipt = contextContinuity.buildCandidateReceipt({
+                      turnRef: cceProtocolState.turnRef,
+                      candidateRef: cand.candidateRef,
+                      baseRevision: cceProtocolState.baseRevision,
+                    });
+                    res.setHeader('X-VCP-CCE-Candidate', JSON.stringify(receipt));
+                  }
+                }
+              }
+              console.log(
+                `[CCE v2] sessionSurface mode=${surfaceProj?.mode || 'in_place_replay'} applied=${Boolean(surfaceProj?.applied)} reason=${surfaceProj?.reason || 'none'} `
+                + `replayed=${surfaceProj?.stats?.replayedCount || 0} leafReplayed=${surfaceProj?.stats?.replayedLeafCount || 0} new=${surfaceProj?.stats?.deliveredNewCount || 0} `
+                + `updated=${surfaceProj?.stats?.updatedCount || 0} deduped=${surfaceProj?.stats?.dedupedCount || 0} `
+                + `notice=${surfaceProj?.stats?.extractedNoticesCount || 0} strippedHeaders=${surfaceProj?.stats?.strippedEmptyHeaders || 0} `
+                + `tailLeaf=${Boolean(surfaceProj?.stats?.tailLeafDelivered)} candidate=${Boolean(ccePendingCandidateRef)}`
+              );
+            }
+          }
+        } catch { /* CCE v2 SessionSurface 投影与候选签发绝不阻断主请求 */ }
       }
 
       // --- 出站前预算：检查 ---
@@ -1517,7 +2052,7 @@ class ChatCompletionHandler {
         },
         {
           noteLoopDispatch: loopCompaction?.noteSent({
-            round: 1, sentCount: finalUpstreamBody.messages?.length ?? 0, loopCount: originalBody.messages?.length ?? 0,
+            round: 1, sentCount: finalUpstreamBody.messages?.length ?? 0, loopCount: initialLoopMessages?.length ?? 0,
             body: finalUpstreamBody,
           }),
           retries: apiRetries,
@@ -1526,6 +2061,21 @@ class ChatCompletionHandler {
           connectionTimeout: apiConnectionTimeoutMs,
           modelFallbackCandidates: semanticModelFallbackCandidates,
           timelineTrace,
+          continuityTrace,
+          continuityHop: { hop: 1, phase: 'initial' },
+          onDispatch: backendCompactionDisabled ? null : (attemptModel, sentBody) => {
+            try {
+              backendCompaction.noteDispatch(compactionRequestId, {
+                model: attemptModel || originalBody.model,
+                body: sentBody,
+                projectedBody: finalUpstreamBody,
+                apiUrl,
+                apiKey,
+                phase: 'before_upstream',
+                round: 1,
+              });
+            } catch { /* 派发遥测绝不阻断主请求 */ }
+          },
           onRetry: async (attempt, errorInfo) => {
             if (!res.headersSent && isOriginalRequestStreaming) {
               if (DEBUG_MODE)
@@ -1547,6 +2097,15 @@ class ChatCompletionHandler {
         const upstreamStatus = firstAiAPIResponse.status;
 
         if (isOriginalRequestStreaming && upstreamStatus !== 200) {
+          if (continuityTrace?.enabled) {
+            try {
+              continuityTrace.settle(
+                continuityTrace.ticketForResponse(firstAiAPIResponse),
+                'http_error',
+                { reason: `http_${upstreamStatus}` }
+              );
+            } catch { /* ignore */ }
+          }
           // If streaming was requested, but upstream returned a non-200 status (e.g., 400, 401, 502, 504),
           // we must return 200 OK and stream the error as an SSE chunk to prevent client listener termination.
           if (!res.headersSent) {
@@ -1612,7 +2171,7 @@ class ChatCompletionHandler {
         res.status(upstreamStatus);
         firstAiAPIResponse.headers.forEach((value, name) => {
           if (
-            !['content-encoding', 'transfer-encoding', 'connection', 'content-length', 'keep-alive', 'x-vcp-tool-loop-handoff'].includes(
+            !['content-encoding', 'transfer-encoding', 'connection', 'content-length', 'keep-alive', 'x-vcp-tool-loop-handoff', 'x-vcp-cce-candidate'].includes(
               name.toLowerCase(),
             )
           ) {
@@ -1635,9 +2194,12 @@ class ChatCompletionHandler {
       loopCompaction?.bindUpstream({ apiUrl, apiKey, signal: abortController.signal });
       const context = {
         ...this.config,
+        projectOutbound,
+        planOutbound,
         handoffGate,
         loopCompaction,
         initialRequestBody: finalUpstreamBody,
+        initialLoopMessages,
         touchRequestActivity,
         pluginManager: toolScope || pluginManager,
         toolExecutor: toolScope ? Object.assign(Object.create(this.toolExecutor), { pluginManager: toolScope }) : this.toolExecutor,
@@ -1657,6 +2219,7 @@ class ChatCompletionHandler {
         _refreshRagBlocksIfNeeded,
         fetchWithRetry: fetchUpstreamWithUsage,
         timelineTrace,
+        continuityTrace,
         isToolResultError,
         formatToolResult,
         vcpToolUseForbidden,
@@ -1821,9 +2384,33 @@ class ChatCompletionHandler {
       // 断点压缩：回复结束（正常、失败、中止都到这里），记日志；交接闸门忙时这一句不算它的。
       loopCompaction?.atBreakpoint({ kind: 'reply_end', gateBusy: gateBusyAt({ handoffGate }) });
       loopCompaction?.noteReplyEnd();
-      if (!interactionOutcomeAccepted) interactionCompletion?.fail();
+      if (!interactionOutcomeAccepted) {
+        interactionCompletion?.fail();
+        if (ccePendingCandidateRef && typeof continuityEngine?.getFragmentStore === 'function') {
+          try {
+            continuityEngine.getFragmentStore().abortCandidate(ccePendingCandidateRef);
+          } catch { /* 清理未接受候选绝不阻断 finally */ }
+        }
+      }
+      if (continuityTrace?.enabled) {
+        try {
+          continuityTrace.close(
+            interactionOutcomeAccepted ? 'accepted' : (abortController.signal.aborted ? 'cancelled' : 'incomplete')
+          );
+        } catch { /* 观察收尾绝不阻断 finally 主流程 */ }
+      }
       cleanupClientDisconnectListeners();
       handoffGate.dispose();
+
+      // 纯后端压缩：请求收尾遥测（脱敏 JSONL），绝不阻断主响应结束流程
+      if (!backendCompactionDisabled) {
+        try {
+          backendCompaction.finishRequest(compactionRequestId, {
+            model: originalBody?.model,
+            reason: interactionOutcomeAccepted ? 'completed' : 'error-or-abort',
+          });
+        } catch { /* 收尾遥测绝不阻断 finally 主流程 */ }
+      }
 
       if (!res.writableEnded && !res.destroyed) {
         // 仍未结束的异常路径不应写入缓存；正常 finish 会自动 finalize。
@@ -1862,6 +2449,12 @@ class ChatCompletionHandler {
 // 暴露纯刷新入口供安全回归测试和内部复用；请求主链路仍通过 handler context 调用同一实现。
 Object.defineProperty(ChatCompletionHandler, 'refreshRagBlocksIfNeeded', {
   value: _refreshRagBlocksIfNeeded,
+  writable: false,
+  configurable: false,
+  enumerable: false
+});
+Object.defineProperty(ChatCompletionHandler, 'fetchWithRetry', {
+  value: fetchWithRetry,
   writable: false,
   configurable: false,
   enumerable: false

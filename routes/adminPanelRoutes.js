@@ -115,6 +115,7 @@ module.exports = function (
   mount("/", "tarotDivination"); // Handles /tarot-divination/*
   mount("/", "toolCallRecords"); // Handles /tool-call-records/*
   mount("/", "jevRegistry"); // Handles /jev/registry/* (JEV 第三方注册表只读调试，实验)
+  mount("/", "contextContinuity"); // Handles /context-continuity/* (CCE 脱敏只读查询与控制)
 
   return adminApiRouter;
 };

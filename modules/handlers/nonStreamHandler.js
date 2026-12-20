@@ -7,6 +7,7 @@ const { formatToolResultBatch, projectToolBatchForUpstream, buildToolPayloadMess
 const { NATIVE_CALL_ID, entriesOf, admitNativeCalls, rejectionNotice, buildNativeToolMessages } = require('../nativeToolLoop');
 const protocolCorrection = require('../vcpLoop/protocolCorrection');
 const { gateBusyAt } = require('../vcpLoop/breakpointCompaction');
+const backendCompaction = require('../backendCompaction/index.js');
 
 const {
   buildClientVisibleContent,
@@ -95,17 +96,21 @@ async function readNonStreamResponseWithSemanticRetry({
   delay = 1000,
   debugMode = false,
   label = 'non_stream',
-  timelineTrace
+  timelineTrace,
+  continuityTrace = null
 }) {
+  const activeContinuity = continuityTrace?.enabled ? continuityTrace : null;
   const maxAttempts = Math.max(Number.isFinite(Number(retries)) && Number(retries) > 0 ? Math.floor(Number(retries)) : 1, 1);
   let response = initialResponse;
   let responseText = '';
   let lastReasoningOnlyText = '';
+  let prevTicketId = null;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (!response) {
-      response = await fetchResponse(attempt);
+      response = await fetchResponse(attempt, prevTicketId);
     }
+    const ticket = activeContinuity ? activeContinuity.ticketForResponse(response) : null;
 
     const upstreamAttempt = timelineTrace?.responses.get(response);
     timelineTrace?.emit('upstream_body_read_started', { attempt: upstreamAttempt });
@@ -140,9 +145,22 @@ async function readNonStreamResponseWithSemanticRetry({
       const code = error?.code;
       const errorCode = typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : undefined;
       timelineTrace?.emit('upstream_body_read_failed', { attempt: upstreamAttempt, errorCode });
+      if (activeContinuity && ticket) {
+        try {
+          activeContinuity.settle(ticket, error?.name === 'AbortError' ? 'cancelled' : 'transport_error');
+        } catch { /* ignore */ }
+      }
       throw error;
     }
     responseText = Buffer.from(arrayBuffer).toString('utf-8');
+    if (activeContinuity && ticket) {
+      try {
+        const parsedUsage = JSON.parse(responseText)?.usage;
+        if (parsedUsage !== undefined) {
+          activeContinuity.usage(ticket, parsedUsage, { source: 'chat' });
+        }
+      } catch { /* 非 JSON 响应跳过 usage */ }
+    }
 
     if (!response.ok || !isReasoningOnlyNonStreamResponse(responseText)) {
       return {
@@ -169,6 +187,12 @@ async function readNonStreamResponseWithSemanticRetry({
     }
 
     const currentDelay = delay * (attempt + 1);
+    if (activeContinuity && ticket) {
+      prevTicketId = ticket.attemptId;
+      try {
+        activeContinuity.settle(ticket, 'incomplete', { reason: 'semantic_retry' });
+      } catch { /* ignore */ }
+    }
     if (debugMode) {
       console.warn(`[NonStream Semantic Retry] ${label}: upstream returned reasoning-only response without visible content. Retrying in ${currentDelay}ms... (${attempt + 1}/${maxAttempts})`);
     }
@@ -220,6 +244,7 @@ class NonStreamHandler {
       budgetGuard,
       agentDelegation,
       timelineTrace,
+      continuityTrace,
       vcpToolUseForbidden,
       apiConnectionTimeoutMs,
       semanticModelFallbackCandidates,
@@ -240,6 +265,30 @@ class NonStreamHandler {
       reasoningToContentModels
     );
     const reasoningTag = normalizeReasoningTag(reasoningToContentTag);
+    const backendCompactionDisabled = backendCompaction.resolveRequestCompactionControl({
+      requestPreprocessorConfig,
+    }).disabled;
+    const compactionRequestId = backendCompaction.resolveCompactionRequestId({
+      explicitId: requestPreprocessorConfig?.backendCompactionRequestId,
+      requestId: originalBody?.requestId,
+      messageId: originalBody?.messageId,
+      tavernRequestId: requestPreprocessorConfig?.tavernContext?.requestId,
+    });
+    const makeBackendDispatchObserver = (projectedBody, phase = 'tool_loop', round = null) => (
+      backendCompactionDisabled ? null : (attemptModel, sentBody) => {
+        try {
+          backendCompaction.noteDispatch(compactionRequestId, {
+            model: attemptModel || originalBody?.model,
+            body: sentBody,
+            projectedBody,
+            apiUrl,
+            apiKey,
+            phase,
+            round,
+          });
+        } catch { /* 派发遥测绝不阻断主非流式循环 */ }
+      }
+    );
 
     const containsImageUrlPart = (content) => Array.isArray(content) &&
       content.some(part => part?.type === 'image_url' && part.image_url && typeof part.image_url.url === 'string');
@@ -291,9 +340,46 @@ class NonStreamHandler {
       return translatedContent;
     };
 
+    const projectOutbound = this.context.projectOutbound || projectToolBatchForUpstream;
     // round：工具循环的轮次，给断点压缩记下这一轮实际发出的请求（存档用同一份请求体，命中缓存）。
-    const fetchNonStreamCompletion = (body, label, round = null) => {
-      const projected = projectToolBatchForUpstream(body);
+    const applyTavernOutbound = (body) => body;
+    const runTavernBeforeToolGuard = async (toolCall) => ({ blocked: false, toolCall });
+    const activeContinuity = continuityTrace?.enabled ? continuityTrace : null;
+    const settleNonStreamTurn = (readResult, overrideOutcome = null, reason = null) => {
+      if (!activeContinuity || !readResult?.response) return;
+      try {
+        const ticket = activeContinuity.ticketForResponse(readResult.response);
+        if (!ticket) return;
+        let outcome = overrideOutcome;
+        let finalReason = reason;
+        if (!outcome) {
+          if (!readResult.response.ok) {
+            outcome = 'http_error';
+            finalReason = finalReason || `http_${readResult.response.status}`;
+          } else if (readResult.semanticRetryExhausted) {
+            outcome = 'incomplete';
+            finalReason = finalReason || 'semantic_retry_exhausted';
+          } else {
+            const parsed = parseNonStreamResponse(readResult.text);
+            if (!parsed.parsedJson || parsed.parsedJson.error) {
+              outcome = 'protocol_error';
+            } else if (isCompleteNonStreamResponse(readResult)) {
+              outcome = 'accepted';
+            } else {
+              outcome = 'incomplete';
+            }
+          }
+        }
+        activeContinuity.settle(ticket, outcome, finalReason ? { reason: finalReason } : undefined);
+      } catch { /* CCE 观测绝不阻断主非流式循环 */ }
+    };
+    const fetchNonStreamCompletion = (body, label, round = null, hopMeta = null) => {
+      const rawProjected = applyTavernOutbound(projectOutbound(body));
+      const projected = typeof this.context.planOutbound === 'function'
+        ? this.context.planOutbound(rawProjected, {
+            reason: round ? undefined : (hopMeta?.phase === 'retry' ? 'retry' : undefined),
+          })
+        : rawProjected;
       const noteLoopDispatch = round ? this.context.loopCompaction?.noteSent({
         round, sentCount: projected.messages?.length ?? 0, loopCount: body.messages?.length ?? 0, body: projected,
       }) : null;
@@ -306,19 +392,32 @@ class NonStreamHandler {
           signal: abortController.signal,
         },
         { retries: apiRetries, delay: apiRetryDelay, debugMode: DEBUG_MODE, connectionTimeout: apiConnectionTimeoutMs, modelFallbackCandidates: semanticModelFallbackCandidates, timelineTrace,
-          noteLoopDispatch }
+          continuityTrace: activeContinuity,
+          continuityHop: hopMeta || { hop: round || 1, phase: round ? 'tool' : 'initial' },
+          noteLoopDispatch,
+          onDispatch: makeBackendDispatchObserver(projected, round ? 'tool_loop' : 'before_upstream', round || 1) }
       );
     };
 
+    const loopSeedMessages = Array.isArray(this.context.initialLoopMessages)
+      ? this.context.initialLoopMessages
+      : originalBody.messages;
     const firstReadResult = await readNonStreamResponseWithSemanticRetry({
       initialResponse: firstAiAPIResponse,
-      fetchResponse: () => fetchNonStreamCompletion(originalBody, 'initial'),
+      fetchResponse: (attempt, retryOf) => fetchNonStreamCompletion(
+        { ...originalBody, messages: loopSeedMessages, stream: false },
+        'initial',
+        null,
+        { hop: 1, phase: attempt > 0 ? 'retry' : 'initial', retryOf: retryOf || null }
+      ),
       retries: apiRetries,
       delay: apiRetryDelay,
       debugMode: DEBUG_MODE,
       label: 'initial',
-      timelineTrace
+      timelineTrace,
+      continuityTrace: activeContinuity
     });
+    settleNonStreamTurn(firstReadResult);
     firstAiAPIResponse = firstReadResult.response;
     const aiResponseText = firstReadResult.text;
     // 非流式无法在等待中途通知用户，只能在拿到响应后把「曾经静默多久」补进正文，
@@ -326,12 +425,20 @@ class NonStreamHandler {
     const nonStreamSilenceNotice = (firstReadResult.silenceWarned && firstReadResult.silenceSeconds)
       ? `\n\n⚠️ 本轮上游曾 ${firstReadResult.silenceSeconds} 秒无任何返回，可能响应缓慢或中途卡顿。如后续仍无内容，建议改用流式输出。\n`
       : '';
-    const noteUpstreamUsage = (responseText, isInitial = false) => {
+    const noteUpstreamUsage = (responseText, isInitial = false, actualModel = undefined) => {
       try {
         const usage = JSON.parse(responseText)?.usage;
+        const resolvedModel = actualModel || (isInitial ? firstAiAPIResponse?.vcpAttemptModel : undefined);
         if (isInitial) finalContextStore.recordUpstreamUsage(originalBody.requestId || originalBody.messageId, usage);
-        budgetGuard?.noteUsage(usage, isInitial ? firstAiAPIResponse?.vcpAttemptModel : undefined);
+        budgetGuard?.noteUsage(usage, resolvedModel);
         this.context.loopCompaction?.noteUsage(usage); // 断点压缩按每轮的实际用量判断有没有过线
+        if (!backendCompactionDisabled) {
+          try {
+            backendCompaction.noteUsage(compactionRequestId, usage, {
+              actualModel: resolvedModel || originalBody?.model,
+            });
+          } catch { /* 压缩遥测绝不阻断主非流式消费 */ }
+        }
       } catch (_) { /* 非 JSON 响应没有 usage，面板保留本地估算 */ }
     };
     noteUpstreamUsage(aiResponseText, true);
@@ -343,7 +450,7 @@ class NonStreamHandler {
     let delegationBudgetStop = null;
     const checkLoopBudget = (messages) => {
       if (!budgetGuard?.active) return null;
-      const build = () => projectToolBatchForUpstream({ ...originalBody, messages, stream: false });
+      const build = () => projectOutbound({ ...originalBody, messages, stream: false });
       let body = build();
       let check = budgetGuard.check(body, 'tool_loop', { silent: budgetGuard.enforcing });
       if (check.over && budgetGuard.enforcing) {
@@ -406,15 +513,16 @@ class NonStreamHandler {
       oneRingAssistantTurnParts.push(fullContentFromAI);
     }
 
-    let recursionDepth = 0;
-    const maxRecursion = maxVCPLoopNonStream || 5;
+    let recursionDepth = 0;    const maxRecursion = maxVCPLoopNonStream || 5;
     const maxCorrectionRetries = protocolCorrection.getMaxCorrectionRetries(this.context.maxProtocolCorrectionRetries);
     let correctionRetries = 0;
     let conversationHistoryForClient = [];
     let currentAIContentForLoop = fullContentFromAI;
     let currentParsedResponse = initParsedResponse;
     let nativeTerminalResponse = null;
-    let currentMessagesForNonStreamLoop = originalBody.messages ? JSON.parse(JSON.stringify(originalBody.messages)) : [];
+    let currentMessagesForNonStreamLoop = Array.isArray(loopSeedMessages)
+      ? JSON.parse(JSON.stringify(loopSeedMessages))
+      : [];
     // 断点压缩（modules/vcpLoop/breakpointCompaction.js）：工具结果之后、派发下一轮之前是一个断点。
     // 过了压缩线就在旁边发存档；存档回来了，把切点之前的消息换成存档（原地改）。
     const loopBreakpoint = async () => {
@@ -494,13 +602,20 @@ class NonStreamHandler {
           }
           const retryBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
           const retryReadResult = await readNonStreamResponseWithSemanticRetry({
-            fetchResponse: () => fetchNonStreamCompletion(retryBody, `native_correction_${correctionRetries}`),
+            fetchResponse: (attempt, retryOf) => fetchNonStreamCompletion(
+              retryBody,
+              `native_correction_${correctionRetries}`,
+              null,
+              { hop: recursionDepth + 1, phase: 'retry', retryOf: retryOf || null }
+            ),
             retries: apiRetries,
             delay: apiRetryDelay,
             debugMode: DEBUG_MODE,
             label: `native_correction_${correctionRetries}`,
-            timelineTrace
+            timelineTrace,
+            continuityTrace: activeContinuity
           });
+          settleNonStreamTurn(retryReadResult);
           if (!retryReadResult.response.ok) break;
           validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(retryReadResult);
           const retryText = retryReadResult.text;
@@ -590,13 +705,20 @@ class NonStreamHandler {
           }
           const retryBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
           const retryReadResult = await readNonStreamResponseWithSemanticRetry({
-            fetchResponse: () => fetchNonStreamCompletion(retryBody, `text_correction_${correctionRetries}`),
+            fetchResponse: (attempt, retryOf) => fetchNonStreamCompletion(
+              retryBody,
+              `text_correction_${correctionRetries}`,
+              null,
+              { hop: recursionDepth + 1, phase: 'retry', retryOf: retryOf || null }
+            ),
             retries: apiRetries,
             delay: apiRetryDelay,
             debugMode: DEBUG_MODE,
             label: `text_correction_${correctionRetries}`,
-            timelineTrace
+            timelineTrace,
+            continuityTrace: activeContinuity
           });
+          settleNonStreamTurn(retryReadResult);
           if (!retryReadResult.response.ok) break;
           validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(retryReadResult);
           const retryText = retryReadResult.text;
@@ -626,17 +748,18 @@ class NonStreamHandler {
 
       if (toolCalls.length > 0) {
         const expandedCalls = await (toolExecutor.expandCalls?.(toolCalls) ?? toolCalls);
-        if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;
-        anyToolProcessedInCurrentIteration = true;
+        if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;        anyToolProcessedInCurrentIteration = true;
         const { normal: normalCalls, archery: archeryCalls } = ToolCallParser.separate(expandedCalls);
         const archeryReceiptGroups = [];
         const archeryStatusSummaryItems = [];
         const visibleToolResults = [];
 
-        // 执行 Archery 调用
-        const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
+        // 执行 Archery 调用        const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
           try {
-            const result = await toolExecutor.execute(toolCall, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName });
+            const guard = await runTavernBeforeToolGuard(toolCall, currentMessagesForNonStreamLoop);
+            const result = guard.blocked
+              ? guard.syntheticResult
+              : await toolExecutor.execute(guard.toolCall, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName });
             const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
 
             if (isError) {
@@ -684,6 +807,30 @@ class NonStreamHandler {
           if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, archeryGroups));
           else currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(combinedArcheryGroups));
 
+          let archeryLoopCompacted = false;
+          {
+            // 同轮 tool_loop 保持纯追加保 KV 缓存；backendCompaction 内部已对称剥离尾部 <system-reminder>
+            if (!backendCompactionDisabled) {
+              const bcLoop = await backendCompaction.compactInToolLoop({
+                messages: currentMessagesForNonStreamLoop,
+                limit: budgetGuard?.limit || 1_000_000,
+                flowlock: Boolean(budgetGuard?.flowlock),
+                requestId: compactionRequestId,
+                sessionId: originalBody?.sessionId || originalBody?.conversationId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.sessionId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.topicId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.chatId || requestPreprocessorConfig?.tavernContext?.sessionId || '',
+                model: originalBody?.model,
+                apiUrl,
+                apiKey,
+                recursionDepth,
+                handoffReady: Boolean(this.context.handoffGate?.isReady?.()),
+                signal: abortController?.signal,
+              });
+              if (bcLoop?.changed && Array.isArray(bcLoop.messages)) {
+                archeryLoopCompacted = true;
+                currentMessagesForNonStreamLoop = bcLoop.messages;
+              }
+            }
+          }
+
           if (archeryStatusSummaryItems.length > 0) {
             visibleToolResults.push(`\n[本轮工具调用摘要:]\n${archeryStatusSummaryItems.join('；')}。\n[本轮工具调用摘要结束]\n`);
           }
@@ -698,19 +845,26 @@ class NonStreamHandler {
           }
           const recursionBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
           const recursionReadResult = await readNonStreamResponseWithSemanticRetry({
-            fetchResponse: () => fetchNonStreamCompletion(recursionBody, `archery_error_depth_${recursionDepth}`, recursionDepth + 2),
+            fetchResponse: (attempt, retryOf) => fetchNonStreamCompletion(
+              recursionBody,
+              `archery_error_depth_${recursionDepth}`,
+              recursionDepth + 2,
+              { hop: recursionDepth + 2, phase: attempt > 0 ? 'retry' : 'tool', retryOf: retryOf || null }
+            ),
             retries: apiRetries,
             delay: apiRetryDelay,
             debugMode: DEBUG_MODE,
             label: `archery_error_depth_${recursionDepth}`,
-            timelineTrace
+            timelineTrace,
+            continuityTrace: activeContinuity
           });
+          settleNonStreamTurn(recursionReadResult);
           const recursionAiResponse = recursionReadResult.response;
 
           if (recursionAiResponse.ok) {
             validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(recursionReadResult);
             const recursionText = recursionReadResult.text;
-            noteUpstreamUsage(recursionText);
+            noteUpstreamUsage(recursionText, false, recursionAiResponse?.vcpAttemptModel);
             const recursionParsedResponse = extractedResponse(recursionText);
             currentParsedResponse = recursionParsedResponse;
             const recursionMessage = recursionParsedResponse.message;
@@ -762,7 +916,7 @@ class NonStreamHandler {
         nonStreamActivityTimer.unref?.();
         let toolResults;
         try {
-          toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName });
+            toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName });
         } finally {
           clearInterval(nonStreamActivityTimer);
           touchRequestActivity?.();
@@ -813,7 +967,16 @@ class NonStreamHandler {
         conversationHistoryForClient.push(noteToolBatch(formatToolResultBatch(visibleToolResults, enableRoleDivider)));
 
         // RAG 保留原表示，与发给模型的内容块分开。
-        if (RAGMemoRefresh) {
+        // CCE v2 方案 C（tail_ephemeral / freezeRagInToolLoop）：同轮多跳工具循环内冻结当轮 RAG，吃满前缀缓存。
+        const freezeRagInToolLoop = Boolean(
+          activeContinuity?.config?.features?.sessionSurface === true
+          && (
+            activeContinuity?.config?.sessionSurface?.freezeRagInToolLoop === true
+            || activeContinuity?.config?.sessionSurface?.ragMode === 'tail_ephemeral'
+            || activeContinuity?.config?.sessionSurface?.ragMode === 'epoch_delta_replay'
+          )
+        );
+        if (RAGMemoRefresh && !freezeRagInToolLoop) {
           const toolResultsTextForRAG = JSON.stringify([
             ...toolResults.flatMap(result => result.content), ...archeryErrorContents
           ], (k, v) =>
@@ -822,7 +985,10 @@ class NonStreamHandler {
           currentMessagesForNonStreamLoop = await _refreshRagBlocksIfNeeded(currentMessagesForNonStreamLoop, {
             lastAiMessage: currentAIContentForLoop,
             toolResultsText: toolResultsTextForRAG
-          }, pluginManager, DEBUG_MODE);
+          }, pluginManager, DEBUG_MODE, {
+            deltaEnabled: Boolean(activeContinuity?.config?.features?.memoryDelta === true),
+            continuityTrace: activeContinuity,
+          });
         }
 
         const modelResultGroups = [
@@ -837,8 +1003,34 @@ class NonStreamHandler {
         if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, modelResultGroups));
         else currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(modelResultGroups, maybeTranslateToolPayloadMedia));
 
+        let normalLoopCompacted = false;
+        {
+          // 同轮 tool_loop 保持纯追加保 KV 缓存；backendCompaction 内部已对称剥离尾部 <system-reminder>
+          if (!backendCompactionDisabled) {
+            const bcLoop = await backendCompaction.compactInToolLoop({
+              messages: currentMessagesForNonStreamLoop,
+              limit: budgetGuard?.limit || 1_000_000,
+              flowlock: Boolean(budgetGuard?.flowlock),
+              requestId: compactionRequestId,
+              sessionId: originalBody?.sessionId || originalBody?.conversationId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.sessionId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.topicId || requestPreprocessorConfig?.vcpchatExtensions?.requestContext?.chatId || requestPreprocessorConfig?.tavernContext?.sessionId || '',
+              model: originalBody?.model,
+              apiUrl,
+              apiKey,
+              recursionDepth,
+              handoffReady: Boolean(this.context.handoffGate?.isReady?.()),
+              signal: abortController?.signal,
+            });
+            if (bcLoop?.changed && Array.isArray(bcLoop.messages)) {
+              normalLoopCompacted = true;
+              currentMessagesForNonStreamLoop = bcLoop.messages;
+            }
+          }
+        }
+
         await loopBreakpoint();
         if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;
+
+
         const loopBudgetNotice = checkLoopBudget(currentMessagesForNonStreamLoop);
         if (loopBudgetNotice) {
           conversationHistoryForClient.push(loopBudgetNotice);
@@ -846,20 +1038,27 @@ class NonStreamHandler {
         }
         const recursionBody = { ...originalBody, messages: currentMessagesForNonStreamLoop, stream: false };
         const recursionReadResult = await readNonStreamResponseWithSemanticRetry({
-          fetchResponse: () => fetchNonStreamCompletion(recursionBody, `tool_loop_depth_${recursionDepth}`, recursionDepth + 2),
+          fetchResponse: (attempt, retryOf) => fetchNonStreamCompletion(
+            recursionBody,
+            `tool_loop_depth_${recursionDepth}`,
+            recursionDepth + 2,
+            { hop: recursionDepth + 2, phase: attempt > 0 ? 'retry' : 'tool', retryOf: retryOf || null }
+          ),
           retries: apiRetries,
           delay: apiRetryDelay,
           debugMode: DEBUG_MODE,
           label: `tool_loop_depth_${recursionDepth}`,
-          timelineTrace
+          timelineTrace,
+          continuityTrace: activeContinuity
         });
+        settleNonStreamTurn(recursionReadResult);
         const recursionAiResponse = recursionReadResult.response;
 
         if (!recursionAiResponse.ok) break;
 
         validUpstreamTurns = validUpstreamTurns && isCompleteNonStreamResponse(recursionReadResult);
         const recursionText = recursionReadResult.text;
-        noteUpstreamUsage(recursionText);
+        noteUpstreamUsage(recursionText, false, recursionAiResponse?.vcpAttemptModel);
         const recursionParsedResponse = extractedResponse(recursionText);
         currentParsedResponse = recursionParsedResponse;
         const recursionMessage = recursionParsedResponse.message;
@@ -939,6 +1138,8 @@ class NonStreamHandler {
 
     if (writeChatLog) writeChatLog(originalBody, chatLogs);
     // OneRing 由主流程在整轮完成且响应发送完成后提交。
+    const finalCompleted = completed && !(abortController && abortController.signal.aborted) && !res.destroyed;
+    const finalAiText = oneRingAssistantTurnParts.join('\n');
     if (!res.writableEnded && !res.destroyed) {
       // A blocking checkpoint may have already opened SSE before an upstream JSON fallback.
       if (res.headersSent && String(res.getHeader?.('Content-Type')).includes('text/event-stream')) {

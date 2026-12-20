@@ -60,9 +60,27 @@ function withStreamUsage(fetchUpstream) {
     // 容灾链换过模型时，拒绝参数的是实际请求的那个模型，不是最初的模型。
     const rejectedKey = response.vcpAttemptModel ? `${url}|${response.vcpAttemptModel}` : usageOption.key;
     markStreamUsageUnsupported(rejectedKey);
+    const continuityTrace = retryOptions?.continuityTrace;
+    let retryOptionsForResend = retryOptions;
+    if (continuityTrace?.enabled) {
+      try {
+        const rejectedTicket = continuityTrace.ticketForResponse(response);
+        if (rejectedTicket) {
+          continuityTrace.settle(rejectedTicket, 'http_error', { reason: 'stream_usage_rejected' });
+          retryOptionsForResend = {
+            ...retryOptions,
+            continuityHop: {
+              ...(retryOptions.continuityHop || {}),
+              phase: 'retry',
+              retryOf: rejectedTicket.attemptId,
+            },
+          };
+        }
+      } catch { /* CCE 观测绝不阻断重发 */ }
+    }
     response.text?.().catch(() => {});
     console.warn(`[StreamUsage] 上游不支持 stream_options.include_usage，已去掉该参数重试并记住此渠道: ${rejectedKey}`);
-    return fetchUpstream(url, options, retryOptions);
+    return fetchUpstream(url, options, retryOptionsForResend);
   };
 }
 

@@ -1,0 +1,53 @@
+{
+  "schemaVersion": 1,
+  "mode": "observe",
+  "scope": {
+    "agents": [],
+    "routes": [],
+    "models": []
+  },
+  "diagnostics": {
+    "sessionSampleRate": 0.25,
+    "blockBytes": 1024,
+    "maxScanBytesPerHop": 4194304
+  },
+  "limits": {
+    "maxTracks": 128,
+    "maxResidentBytes": 33554432,
+    "ttlSeconds": 1800,
+    "maxQueuedEvents": 512
+  },
+  "telemetry": {
+    "persist": false,
+    "retentionDays": 3,
+    "maxDiskBytes": 16777216
+  },
+  "features": {
+    "providerAffinity": true,
+    "templateLayout": true,
+    "deterministicOutbound": true,
+    "loopAppend": true,
+    "memoryDelta": true,
+    "crossTurn": true,
+    "windowAdvice": false,
+    "sessionSurface": true,
+    "producerAdapters": true,
+    "coalescedReclaim": true
+  },
+  "crossTurn": {
+    "enforcement": "shadow",
+    "ragDedupe": true,
+    "requireTrustedIdentity": true
+  },
+  "sessionSurface": {
+    "allowInMemoryPayload": true,
+    "ragMode": "tail_ephemeral",
+    "freezeRagInToolLoop": true,
+    "stripEmptyRagHeaders": true
+  },
+  "providerAffinity": {
+    "channels": [],
+    "retention": null,
+    "maxUnsupportedCache": 1024
+  }
+}
