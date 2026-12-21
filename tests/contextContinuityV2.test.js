@@ -35,9 +35,29 @@ test('T18: 双端协议协商校验（旧客户端/错版本/超限/提权伪锚
   // 缺能力
   assert.equal(cce.parseClientEnvelope({ contextContinuity: { version: 2, capabilities: [], topicRef: 't1', turnRef: 'r1', baseRevision: 0 } }).reason, 'missing_capabilities');
 
-  // 超限信封
-  const huge = 'x'.repeat(70 * 1024);
+  // 超限信封（256KB 上限；239+ 工具展开锚点约 70KB 必须合法放行）
+  const huge = 'x'.repeat(270 * 1024);
   assert.equal(cce.parseClientEnvelope({ contextContinuity: { version: 2, capabilities: ['surface_replay'], topicRef: huge, turnRef: 'r1', baseRevision: 0 } }).reason, 'envelope_too_large');
+  const manyAnchors = Array.from({ length: 260 }, (_, idx) => ({
+    messageId: `m_${idx}`,
+    revision: `fnv:${String(idx).padStart(16, '0')}`,
+    ordinal: 0,
+    messageIndex: idx,
+    role: idx === 0 ? 'system' : (idx % 2 === 1 ? 'user' : 'assistant'),
+    contentHash: `fnv:${String(idx).padStart(16, '0')}`,
+  }));
+  const largeOk = cce.parseClientEnvelope({
+    contextContinuity: {
+      version: 2,
+      capabilities: ['surface_replay', 'commit_ack'],
+      topicRef: 'agent:long-topic',
+      turnRef: 'turn-long',
+      baseRevision: 5,
+      anchors: manyAnchors,
+    },
+  });
+  assert.equal(largeOk.accepted, true);
+  assert.equal(largeOk.envelope.anchors.length, 260);
 
   // 伪造权限字段提权 → 直接拒绝
   const privRes = cce.parseClientEnvelope({

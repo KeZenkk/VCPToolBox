@@ -16,14 +16,14 @@ const crypto = require('crypto');
 const CCE_PROTOCOL_VERSION = 2;
 
 const PROTOCOL_LIMITS = Object.freeze({
-  maxEnvelopeBytes: 64 * 1024,
-  maxAnchors: 512,
+  maxEnvelopeBytes: 256 * 1024,
+  maxAnchors: 1024,
   maxInvalidations: 128,
   maxForgetRules: 128,
   maxRefLength: 160,
   maxCapabilities: 16,
-  maxCandidateTtlSeconds: 600,
-  defaultCandidateTtlSeconds: 180,
+  maxCandidateTtlSeconds: 7200,
+  defaultCandidateTtlSeconds: 1800,
 });
 
 const KNOWN_CAPABILITIES = Object.freeze(new Set([
