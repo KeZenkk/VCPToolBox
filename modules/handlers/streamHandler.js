@@ -1095,6 +1095,7 @@ class StreamHandler {
     }
 
     // --- VCP 循环 ---
+    let archeryEmptyReplyRecovered = false;
     while (!upstreamIdleTimedOut && recursionDepth < maxRecursion) {
       // 检查中止信号
       if (abortController && abortController.signal.aborted) {
@@ -1408,8 +1409,23 @@ class StreamHandler {
       const expandedCalls = await (toolExecutor.expandCalls?.(toolCalls) ?? toolCalls);
       if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;      const { normal: normalCalls, archery: archeryCalls } = ToolCallParser.separate(expandedCalls);
       const archeryReceiptGroups = [];
+      const archerySilentReceiptGroups = [];
       const archeryStatusSummaryItems = [];
       const visibleToolResults = [];
+      const formatSilentArcherySummary = (toolCall, result) => {
+        const rawText = Array.isArray(result?.content)
+          ? result.content
+              .map(part => (part?.type === 'text' && typeof part.text === 'string' ? part.text.trim() : ''))
+              .filter(Boolean)
+              .join('\n')
+              .trim()
+          : '';
+        if (rawText) {
+          const clipped = rawText.length > 500 ? `${rawText.slice(0, 500)}…` : rawText;
+          return `[静默工具 "${toolCall.name}" 已执行完成 (archery: no_reply)]\n${clipped}`;
+        }
+        return `[静默工具 "${toolCall.name}" 已执行完成 (archery: no_reply)]`;
+      };
       const emitToolBatch = () => {
         if (res.writableEnded || res.destroyed || abortController?.signal.aborted) return;
         const content = formatToolResultBatch(visibleToolResults, enableRoleDivider);
@@ -1472,6 +1488,13 @@ class StreamHandler {
           } else if (result.approvalFeedbackContent?.length) {
             // 用户明确输入的审核留言优先于 archery 静默；只回灌留言，不回灌成功业务输出。
             archeryReceiptGroups[index] = { name: toolCall.name, callId: toolCall[NATIVE_CALL_ID], parts: result.approvalFeedbackContent };
+          } else {
+            // 静默成功的 archery 工具保留精炼封口回执，供原生 FC 历史封存（下一轮可完整回放不失忆）及无正文补答续跑。
+            archerySilentReceiptGroups[index] = {
+              name: toolCall.name,
+              callId: toolCall[NATIVE_CALL_ID],
+              parts: [{ type: 'text', text: formatSilentArcherySummary(toolCall, result) }],
+            };
           }
 
           const forceThisOne = !shouldShowVCP && toolCall.markHistory;
@@ -1486,18 +1509,58 @@ class StreamHandler {
         }
       }));
       const archeryGroups = archeryReceiptGroups.filter(Boolean);
+      const archerySilentGroups = archerySilentReceiptGroups.filter(Boolean);
       const archeryErrorContents = archeryGroups.flatMap(group => group.parts);
       const textProtocolErrorGroups = !nativeTurn
         ? textProtocolErrors.map(err => protocolCorrection.createTextProtocolErrorResult(err))
         : [];
+      const hasVisibleAssistantReply = oneRingAssistantTurnParts.length > 0
+        || Boolean(currentAIContentForLoop && currentAIContentForLoop.trim());
+      const needsNativeEmptyReplyRecovery = Boolean(
+        nativeTurn
+        && normalCalls.length === 0
+        && archeryCalls.length > 0
+        && archeryErrorContents.length === 0
+        && textProtocolErrorGroups.length === 0
+        && !hasVisibleAssistantReply
+        && !archeryEmptyReplyRecovered
+        && typeof fetchWithRetry === 'function'
+        && (recursionDepth + 1) < maxRecursion
+        && !abortController?.signal.aborted
+        && !res.writableEnded
+        && !res.destroyed
+      );
 
-      // 处理纯 Archery 的错误、用户审核留言或同轮混杂的文本协议错误；成功留言不改变工具成功状态。
-      if (normalCalls.length === 0 && (archeryErrorContents.length > 0 || textProtocolErrorGroups.length > 0)) {
-        const combinedArcheryGroups = [...archeryGroups, ...textProtocolErrorGroups];
+      // 处理纯 Archery 的错误、用户审核留言、同轮混杂的文本协议错误，或原生 FC 尚未输出任何可见正文时的补正文续答。
+      if (normalCalls.length === 0 && (archeryErrorContents.length > 0 || textProtocolErrorGroups.length > 0 || needsNativeEmptyReplyRecovery)) {
+        let effectiveArcheryGroups = archeryGroups;
+        if (needsNativeEmptyReplyRecovery) {
+          archeryEmptyReplyRecovered = true;
+          effectiveArcheryGroups = archerySilentGroups.map((group) => ({
+            ...group,
+            parts: [
+              ...group.parts,
+              {
+                type: 'text',
+                text: '[系统提示] 以上静默工具已执行完成，但你本轮尚未向用户输出回复正文。请直接完成对用户的正式回复，不要重复调用该工具。',
+              },
+            ],
+          }));
+          for (const toolCall of archeryCalls) {
+            archeryStatusSummaryItems.push(`${toolCall.name} 调用成功`);
+          }
+        } else if (nativeTurn && archerySilentGroups.length > 0) {
+          const coveredCallIds = new Set(archeryGroups.map((g) => g?.callId).filter(Boolean));
+          const extraSilent = archerySilentGroups.filter((g) => g?.callId && !coveredCallIds.has(g.callId));
+          if (extraSilent.length > 0) {
+            effectiveArcheryGroups = [...archeryGroups, ...extraSilent];
+          }
+        }
+        const combinedArcheryGroups = [...effectiveArcheryGroups, ...textProtocolErrorGroups];
         let archeryNativeMsgs = null;
         if (nativeTurn) {
-          archeryNativeMsgs = buildNativeToolMessages(nativeTurn.calls, archeryGroups);
-          appendReceipts(archeryNativeMsgs, archeryGroups);
+          archeryNativeMsgs = buildNativeToolMessages(nativeTurn.calls, effectiveArcheryGroups);
+          appendReceipts(archeryNativeMsgs, effectiveArcheryGroups);
         }
         else appendReceipts([await buildToolPayloadMessage(combinedArcheryGroups)], combinedArcheryGroups);
 
@@ -1601,9 +1664,16 @@ class StreamHandler {
 
       if (normalCalls.length === 0) {
         emitToolBatch();
+        if (nativeTurn && !res.writableEnded && !res.destroyed) {
+          const silentNativeMsgs = buildNativeToolMessages(nativeTurn.calls, archerySilentGroups);
+          try {
+            emitNativeToolResults(silentNativeMsgs);
+          } catch (e) { }
+        }
         if (!res.writableEnded && !res.destroyed) {
           try {
             const finalReasoning = (
+              !nativeTurn &&
               !lastAIResponseData?.invalidOwnedNativeTurn &&
               !lastAIResponseData?.streamAborted &&
               !lastAIResponseData?.malformedFunctionCall &&

@@ -45,6 +45,12 @@ const ALLOWED_TOOL_REPRESENTATIONS = Object.freeze(new Set([
   'unknown',
 ]));
 
+const ALLOWED_RAG_MODES = Object.freeze(new Set([
+  'in_place_replay',
+  'tail_ephemeral',
+  'epoch_delta_replay',
+]));
+
 function safeStr(value, maxLen = PROTOCOL_LIMITS.maxRefLength) {
   if (typeof value !== 'string') return '';
   const trimmed = value.trim();
@@ -257,6 +263,15 @@ function parseClientEnvelope(vcpchatExtensions, options = {}) {
     }
   }
 
+  // 解析可选 ragMode（客户端显式覆写；缺省/auto/非法一律回退 null 由服务端白名单决定，避免破坏旧客户端与安全边界）
+  let ragMode = null;
+  if (typeof raw.ragMode === 'string') {
+    const normRagMode = raw.ragMode.trim().toLowerCase();
+    if (ALLOWED_RAG_MODES.has(normRagMode)) {
+      ragMode = normRagMode;
+    }
+  }
+
   return {
     accepted: true,
     reason: 'ok',
@@ -272,6 +287,7 @@ function parseClientEnvelope(vcpchatExtensions, options = {}) {
       commitAck,
       invalidations: Object.freeze(invalidations),
       forgetRules: Object.freeze(forgetRules),
+      ragMode,
       byteSize,
     }),
   };

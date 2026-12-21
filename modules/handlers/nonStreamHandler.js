@@ -513,7 +513,9 @@ class NonStreamHandler {
       oneRingAssistantTurnParts.push(fullContentFromAI);
     }
 
-    let recursionDepth = 0;    const maxRecursion = maxVCPLoopNonStream || 5;
+    let recursionDepth = 0;
+    let archeryEmptyReplyRecovered = false;
+    const maxRecursion = maxVCPLoopNonStream || 5;
     const maxCorrectionRetries = protocolCorrection.getMaxCorrectionRetries(this.context.maxProtocolCorrectionRetries);
     let correctionRetries = 0;
     let conversationHistoryForClient = [];
@@ -753,8 +755,23 @@ class NonStreamHandler {
         if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;        anyToolProcessedInCurrentIteration = true;
         const { normal: normalCalls, archery: archeryCalls } = ToolCallParser.separate(expandedCalls);
         const archeryReceiptGroups = [];
+        const archerySilentReceiptGroups = [];
         const archeryStatusSummaryItems = [];
         const visibleToolResults = [];
+        const formatSilentArcherySummary = (toolCall, result) => {
+          const rawText = Array.isArray(result?.content)
+            ? result.content
+                .map(part => (part?.type === 'text' && typeof part.text === 'string' ? part.text.trim() : ''))
+                .filter(Boolean)
+                .join('\n')
+                .trim()
+            : '';
+          if (rawText) {
+            const clipped = rawText.length > 500 ? `${rawText.slice(0, 500)}…` : rawText;
+            return `[静默工具 "${toolCall.name}" 已执行完成 (archery: no_reply)]\n${clipped}`;
+          }
+          return `[静默工具 "${toolCall.name}" 已执行完成 (archery: no_reply)]`;
+        };
 
         // 执行 Archery 调用        const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
           try {
@@ -778,6 +795,12 @@ class NonStreamHandler {
             } else if (result.approvalFeedbackContent?.length) {
               // 用户明确输入的审核留言优先于 archery 静默；业务成功状态保持不变。
               archeryReceiptGroups[index] = { name: toolCall.name, callId: toolCall[NATIVE_CALL_ID], parts: result.approvalFeedbackContent };
+            } else {
+              archerySilentReceiptGroups[index] = {
+                name: toolCall.name,
+                callId: toolCall[NATIVE_CALL_ID],
+                parts: [{ type: 'text', text: formatSilentArcherySummary(toolCall, result) }],
+              };
             }
             return { tool: toolCall, result: result.content };
           } catch (e) {
@@ -786,13 +809,52 @@ class NonStreamHandler {
           }
         }));
         const archeryGroups = archeryReceiptGroups.filter(Boolean);
+        const archerySilentGroups = archerySilentReceiptGroups.filter(Boolean);
         const archeryErrorContents = archeryGroups.flatMap(group => group.parts);
         const textProtocolErrorGroups = !ownedCalls
           ? textProtocolErrors.map(err => protocolCorrection.createTextProtocolErrorResult(err))
           : [];
+        const hasVisibleAssistantReply = oneRingAssistantTurnParts.length > 0
+          || Boolean(currentAIContentForLoop && currentAIContentForLoop.trim());
+        const needsNativeEmptyReplyRecovery = Boolean(
+          ownedCalls
+          && normalCalls.length === 0
+          && archeryCalls.length > 0
+          && archeryErrorContents.length === 0
+          && textProtocolErrorGroups.length === 0
+          && !hasVisibleAssistantReply
+          && !archeryEmptyReplyRecovered
+          && (recursionDepth + 1) < maxRecursion
+          && !abortController?.signal.aborted
+          && !res.writableEnded
+          && !res.destroyed
+        );
 
-        // 处理纯 Archery 的错误、用户审核留言或同轮混杂的文本协议错误；成功留言不改变工具成功状态。
-        if (normalCalls.length === 0 && (archeryErrorContents.length > 0 || textProtocolErrorGroups.length > 0)) {
+        // 处理纯 Archery 的错误、用户审核留言、同轮混杂的文本协议错误，或原生 FC 无正文时的补正文续答。
+        if (normalCalls.length === 0 && (archeryErrorContents.length > 0 || textProtocolErrorGroups.length > 0 || needsNativeEmptyReplyRecovery)) {
+          let effectiveArcheryGroups = archeryGroups;
+          if (needsNativeEmptyReplyRecovery) {
+            archeryEmptyReplyRecovered = true;
+            effectiveArcheryGroups = archerySilentGroups.map((group) => ({
+              ...group,
+              parts: [
+                ...group.parts,
+                {
+                  type: 'text',
+                  text: '[系统提示] 以上静默工具已执行完成，但你本轮尚未向用户输出回复正文。请直接完成对用户的正式回复，不要重复调用该工具。',
+                },
+              ],
+            }));
+            for (const toolCall of archeryCalls) {
+              archeryStatusSummaryItems.push(`${toolCall.name} 调用成功`);
+            }
+          } else if (ownedCalls && archerySilentGroups.length > 0) {
+            const coveredCallIds = new Set(archeryGroups.map((g) => g?.callId).filter(Boolean));
+            const extraSilent = archerySilentGroups.filter((g) => g?.callId && !coveredCallIds.has(g.callId));
+            if (extraSilent.length > 0) {
+              effectiveArcheryGroups = [...archeryGroups, ...extraSilent];
+            }
+          }
           let assistantMessages = [makeAssistantMessage()];
           if (enableRoleDivider && enableRoleDividerInLoop) {
             assistantMessages = roleDivider.process(assistantMessages, {
@@ -805,8 +867,8 @@ class NonStreamHandler {
           }
           currentMessagesForNonStreamLoop.push(...assistantMessages);
 
-          const combinedArcheryGroups = [...archeryGroups, ...textProtocolErrorGroups];
-          if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, archeryGroups));
+          const combinedArcheryGroups = [...effectiveArcheryGroups, ...textProtocolErrorGroups];
+          if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, effectiveArcheryGroups));
           else currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(combinedArcheryGroups));
 
           let archeryLoopCompacted = false;

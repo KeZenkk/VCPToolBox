@@ -308,7 +308,7 @@ function stripTrailingSystemReminder(value) {
 }
 
 function isEphemeralSystemInjectionText(text, role = 'user') {
-    if (role !== 'user') return false;
+    if (role !== 'user' && role !== 'system') return false;
     const normalized = normalizeNewlines(text).trimStart();
     if (!normalized.startsWith('[系统提示:]')) return false;
     if (isBackendSpanText(normalized) || isFrontendCheckpointText(normalized, 'user')) return false;

@@ -51,6 +51,8 @@ const TRAY_FENCE_META_START_RE = /^[—─\-]{3,}\s*VCP元思维模块\s*[—─
 const TRAY_FENCE_META_END_RE = /^[—─\-]{3,}\s*VCP元思考加载结束\s*[—─\-]{3,}$/;
 const TRAY_FENCE_FORUM_START_RE = /^[—─\-]{3,}\s*VCP论坛模块\s*[—─\-]{3,}$/;
 const TRAY_FENCE_DASH_CLOSE_RE = /^[—─\-]{4,}$/;
+const TRAY_FENCE_REMINDER_START_RE = /^<system-reminder>(?:\s|$)/i;
+const TRAY_FENCE_REMINDER_END_RE = /<\/system-reminder>\s*$/i;
 const TRAY_HEADED_SECTION_RE = /^[—─\-]{3,}\s*\[([^\]]+)\]\s*[—─\-]{3,}$/;
 const TRAY_MD_H1_RE = /^#\s+(.+)$/;
 const TRAY_NON_DEDUP_ANCHOR_RE = /^\[本轮截图存档\]/;
@@ -106,6 +108,44 @@ function isHostTrayMessage(message) {
   if (!message || (message.role !== 'user' && message.role !== 'system')) return false;
   if (typeof message.content !== 'string') return false;
   return message.content.startsWith(`${TRAY_HEADER_PREFIX}\n`) || message.content.startsWith(`${TRAY_HEADER_PREFIX}\r\n`);
+}
+
+/**
+ * 判断一条消息是否是 VCPTavern before_upstream 以 tailMode='push' 独立推入的纯 <system-reminder> 宿主消息。
+ * 注意：此函数仅作形态判定，仍须经 mapMessagesToClientAnchors 的 clientHashSet 双盲核验后才认定为宿主托盘，
+ * 绝不把用户手发的消息误收，也不纳入 isTrustedRagHostMessage。
+ */
+function isStandaloneSystemReminderMessage(message) {
+  if (!message || message.role !== 'user' || typeof message.content !== 'string') return false;
+  const extracted = extractTrailingSystemReminderFromText(message.content);
+  return Boolean(extracted && extracted.standalone);
+}
+
+/**
+ * O(N) 无回溯地从字符串末尾提取最后一个完整闭合的 <system-reminder>...</system-reminder> 宿主提醒块。
+ * 绝不跨块吞并用户正文前部手写的 <system-reminder> 示例。
+ */
+function extractTrailingSystemReminderFromText(text) {
+  if (typeof text !== 'string' || !text) return null;
+  const trimmedEnd = text.replace(/[ \t]+$/, '');
+  const closeTag = '</system-reminder>';
+  const openTag = '<system-reminder>';
+  const lower = trimmedEnd.toLowerCase();
+  if (!lower.endsWith(closeTag)) return null;
+  const closeIdx = trimmedEnd.length - closeTag.length;
+  const openIdx = lower.lastIndexOf(openTag, closeIdx);
+  if (openIdx === -1) return null;
+  if (lower.indexOf(closeTag, openIdx) !== closeIdx) return null;
+  const reminderText = trimmedEnd.slice(openIdx).trim();
+  const before = trimmedEnd.slice(0, openIdx);
+  if (!before.trim()) {
+    return { reminderText, strippedText: '', standalone: true };
+  }
+  const sepMatch = before.match(/(?:\r?\n[ \t]*)+$/);
+  if (!sepMatch) return null;
+  const strippedText = before.slice(0, sepMatch.index);
+  if (!strippedText) return null;
+  return { reminderText, strippedText, standalone: false };
 }
 
 /**
@@ -209,33 +249,109 @@ function stripTrailingScreenshotArchiveFromContent(content) {
 }
 
 /**
+ * 从消息 content（string 或多模态数组中最后一个 text part）尝试剥离 VCPTavern before_upstream 尾部追加的
+ * `<system-reminder>...</system-reminder>` 宿主提醒块。
+ * 与 VCPTavern._updateLastTextInContent 对称（支持 [text, image_url] 与纯图追加 standalone text part），
+ * 仅用于与客户端锚点哈希双盲对拍后确认属宿主注入，绝不误伤用户手写正文。
+ */
+function stripTrailingSystemReminderFromContent(content) {
+  if (typeof content === 'string') {
+    const extracted = extractTrailingSystemReminderFromText(content);
+    if (!extracted || extracted.standalone || !extracted.strippedText.trim()) return null;
+    return {
+      reminderText: extracted.reminderText,
+      strippedContent: extracted.strippedText,
+    };
+  }
+  if (Array.isArray(content) && content.length > 0) {
+    let lastTextIdx = -1;
+    for (let i = content.length - 1; i >= 0; i--) {
+      const part = content[i];
+      if (part && part.type === 'text' && typeof part.text === 'string') {
+        lastTextIdx = i;
+        break;
+      }
+    }
+    if (lastTextIdx === -1) return null;
+    const targetPart = content[lastTextIdx];
+    const extracted = extractTrailingSystemReminderFromText(targetPart.text);
+    if (!extracted) return null;
+    if (extracted.standalone) {
+      if (content.length <= 1) return null;
+      const nextParts = content.slice();
+      nextParts.splice(lastTextIdx, 1);
+      return {
+        reminderText: extracted.reminderText,
+        strippedContent: nextParts,
+      };
+    }
+    const nextParts = content.slice();
+    if (extracted.strippedText.length > 0) {
+      nextParts[lastTextIdx] = { ...targetPart, text: extracted.strippedText };
+    } else if (nextParts.length > 1) {
+      nextParts.splice(lastTextIdx, 1);
+    } else {
+      return null;
+    }
+    return {
+      reminderText: extracted.reminderText,
+      strippedContent: nextParts,
+    };
+  }
+  return null;
+}
+
+/**
  * 构造用户消息的宿主装饰剥离候选（最小改动优先）：
- * 1) 仅剥前导 [系统通知]；
- * 2) 先剥前导 [系统通知] + 再剥尾部 [本轮截图存档]（恢复图文轮 notice 剥离）；
- * 3) 仅剥尾部 [本轮截图存档]（无 notice 但有截图存档的图文轮）。
- * 所有候选都必须通过客户端原始锚点 contentHash 双盲核验才会生效。
+ * 宿主可能依次施加前导 [系统通知]、尾部 [本轮截图存档]、以及最外层尾部 VCPTavern <system-reminder>，
+ * 按子集顺序构造候选；所有候选都必须通过客户端原始锚点 contentHash 双盲核验才会生效。
  */
 function buildStrippedUserDecorationCandidates(content) {
   const candidates = [];
-  const noticeOnly = stripLeadingSystemNoticeFromContent(content);
-  if (noticeOnly) {
-    candidates.push(noticeOnly);
-    const noticeAndArchive = stripTrailingScreenshotArchiveFromContent(noticeOnly.strippedContent);
-    if (noticeAndArchive) {
+  const pushBaseCandidates = (baseContent, trailingReminderText = null) => {
+    const appendReminder = (parts) => {
+      const clean = parts.filter((p) => typeof p === 'string' && p.trim());
+      if (trailingReminderText) clean.push(trailingReminderText);
+      return clean.join('\n\n');
+    };
+    const noticeOnly = stripLeadingSystemNoticeFromContent(baseContent);
+    if (noticeOnly) {
       candidates.push({
-        noticeText: `${noticeOnly.noticeText}\n\n${noticeAndArchive.archiveText}`,
-        strippedContent: noticeAndArchive.strippedContent,
-        extractedArchiveText: noticeAndArchive.archiveText,
+        noticeText: appendReminder([noticeOnly.noticeText]),
+        strippedContent: noticeOnly.strippedContent,
+        ...(trailingReminderText ? { extractedReminderText: trailingReminderText } : {}),
+      });
+      const noticeAndArchive = stripTrailingScreenshotArchiveFromContent(noticeOnly.strippedContent);
+      if (noticeAndArchive) {
+        candidates.push({
+          noticeText: appendReminder([noticeOnly.noticeText, noticeAndArchive.archiveText]),
+          strippedContent: noticeAndArchive.strippedContent,
+          extractedArchiveText: noticeAndArchive.archiveText,
+          ...(trailingReminderText ? { extractedReminderText: trailingReminderText } : {}),
+        });
+      }
+    }
+    const archiveOnly = stripTrailingScreenshotArchiveFromContent(baseContent);
+    if (archiveOnly) {
+      candidates.push({
+        noticeText: appendReminder([archiveOnly.archiveText]),
+        strippedContent: archiveOnly.strippedContent,
+        extractedArchiveText: archiveOnly.archiveText,
+        ...(trailingReminderText ? { extractedReminderText: trailingReminderText } : {}),
       });
     }
-  }
-  const archiveOnly = stripTrailingScreenshotArchiveFromContent(content);
-  if (archiveOnly) {
+  };
+
+  pushBaseCandidates(content, null);
+
+  const reminderOnly = stripTrailingSystemReminderFromContent(content);
+  if (reminderOnly) {
     candidates.push({
-      noticeText: archiveOnly.archiveText,
-      strippedContent: archiveOnly.strippedContent,
-      extractedArchiveText: archiveOnly.archiveText,
+      noticeText: reminderOnly.reminderText,
+      strippedContent: reminderOnly.strippedContent,
+      extractedReminderText: reminderOnly.reminderText,
     });
+    pushBaseCandidates(reminderOnly.strippedContent, reminderOnly.reminderText);
   }
   return candidates;
 }
@@ -261,11 +377,12 @@ function mapMessagesToClientAnchors(messages, clientAnchors = [], options = {}) 
     leadingSystemCount += 1;
   }
 
-  // 识别宿主托盘消息：以 [系统提示:] 开头且不与当前游标处的真实客户端锚点同哈希
+  // 识别宿主托盘消息：以 [系统提示:] 开头（或叶模式下 VCPTavern 独立 push 的纯 <system-reminder>）且不与客户端锚点同哈希
   const clientHashSet = new Set(clientAnchors.map((a) => `${a.role}:${a.contentHash || ''}`));
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (isHostTrayMessage(msg)) {
+    const isTavernStandalone = extractSystemNotice && isStandaloneSystemReminderMessage(msg);
+    if (isHostTrayMessage(msg) || isTavernStandalone) {
       const canonicalDigest = deterministicMessageDigest(msg);
       const rawDigest = deterministicContentDigest(extractMessageText(msg.content));
       if (!clientHashSet.has(`${msg.role}:${canonicalDigest}`) && !clientHashSet.has(`${msg.role}:${rawDigest}`)) {
@@ -494,6 +611,7 @@ function splitTrayStructuralBlocks(text) {
     TRAY_FENCE_NOTICE_START_RE.test(trimmed)
     || TRAY_FENCE_META_START_RE.test(trimmed)
     || TRAY_FENCE_FORUM_START_RE.test(trimmed)
+    || TRAY_FENCE_REMINDER_START_RE.test(trimmed)
     || TRAY_HEADED_SECTION_RE.test(trimmed)
     || TRAY_MD_H1_RE.test(trimmed)
   );
@@ -508,6 +626,7 @@ function splitTrayStructuralBlocks(text) {
     // 1) 显式起止围栏块
     let fenceKey = null;
     let fenceEndRe = null;
+    let fenceDedupable = true;
     if (TRAY_FENCE_NOTICE_START_RE.test(trimmed)) {
       fenceKey = 'fence:system_notice';
       fenceEndRe = TRAY_FENCE_NOTICE_END_RE;
@@ -517,20 +636,28 @@ function splitTrayStructuralBlocks(text) {
     } else if (TRAY_FENCE_FORUM_START_RE.test(trimmed)) {
       fenceKey = 'fence:vcp_forum';
       fenceEndRe = TRAY_FENCE_DASH_CLOSE_RE;
+    } else if (TRAY_FENCE_REMINDER_START_RE.test(trimmed)) {
+      // VCPTavern before_upstream 提醒块：保持整块原子性（不被内部空行撕裂）且不跨轮去重（冷却由 VCPTavern 自身仲裁）
+      fenceKey = 'fence:system_reminder';
+      fenceEndRe = TRAY_FENCE_REMINDER_END_RE;
+      fenceDedupable = false;
     }
 
     if (fenceKey && fenceEndRe) {
       const buf = [lines[i]];
+      const singleLineClosed = fenceKey === 'fence:system_reminder' && fenceEndRe.test(trimmed);
       i += 1;
-      while (i < lines.length) {
-        buf.push(lines[i]);
-        const endTrimmed = lines[i].trim();
-        i += 1;
-        if (fenceEndRe.test(endTrimmed)) break;
+      if (!singleLineClosed) {
+        while (i < lines.length) {
+          buf.push(lines[i]);
+          const endTrimmed = lines[i].trim();
+          i += 1;
+          if (fenceEndRe.test(endTrimmed)) break;
+        }
       }
       const blockText = buf.join('\n').trim();
       if (blockText) {
-        blocks.push({ key: fenceKey, text: blockText, dedupable: true });
+        blocks.push({ key: fenceKey, text: blockText, dedupable: fenceDedupable });
       }
       continue;
     }
@@ -805,6 +932,7 @@ function formatRagSlotMessage(anchorId, entries, options = {}) {
 function collectLeafBodyParts(deferredTailTrays, leadingNoticeTexts = []) {
   const textTrayBodies = [];
   const nonTextTrays = [];
+  let leafRole = 'user';
 
   for (const notice of leadingNoticeTexts) {
     const trimmed = String(notice || '').trim();
@@ -812,7 +940,8 @@ function collectLeafBodyParts(deferredTailTrays, leadingNoticeTexts = []) {
   }
 
   for (const trayMsg of deferredTailTrays) {
-    if (trayMsg && trayMsg.role === 'user' && typeof trayMsg.content === 'string') {
+    if (trayMsg && (trayMsg.role === 'user' || trayMsg.role === 'system') && typeof trayMsg.content === 'string') {
+      if (trayMsg.role === 'system') leafRole = 'system';
       let body = trayMsg.content.trim();
       if (body.startsWith(TRAY_HEADER_PREFIX)) {
         body = body.slice(TRAY_HEADER_PREFIX.length).trim();
@@ -823,12 +952,12 @@ function collectLeafBodyParts(deferredTailTrays, leadingNoticeTexts = []) {
     }
   }
 
-  return { textTrayBodies, nonTextTrays };
+  return { textTrayBodies, nonTextTrays, leafRole };
 }
 
 function buildTailEphemeralLeafMessages(deferredTailTrays, slotContent, leadingNoticeTexts = []) {
   const result = [];
-  const { textTrayBodies, nonTextTrays } = collectLeafBodyParts(deferredTailTrays, leadingNoticeTexts);
+  const { textTrayBodies, nonTextTrays, leafRole } = collectLeafBodyParts(deferredTailTrays, leadingNoticeTexts);
 
   for (const msg of nonTextTrays) {
     result.push(msg);
@@ -843,7 +972,7 @@ function buildTailEphemeralLeafMessages(deferredTailTrays, slotContent, leadingN
   }
   if (parts.length > 0) {
     result.push({
-      role: 'user',
+      role: leafRole,
       content: `${TRAY_HEADER_PREFIX}\n${parts.join('\n\n')}`,
     });
   }
@@ -851,16 +980,17 @@ function buildTailEphemeralLeafMessages(deferredTailTrays, slotContent, leadingN
 }
 
 /**
- * 确定性构建 epoch_delta_replay 冻结叶子消息（首次交付与跨轮回放共用同一构造器，确保 100% 字节全等）。
+ * 确定性构建 epoch_delta_replay 冻结叶子消息（首次交付与跨轮回放共用同一构造器，确保 100% 字节与角色全等）。
  */
-function formatEpochLeafMessage(nonRagBody, slotContent) {
+function formatEpochLeafMessage(nonRagBody, slotContent, options = {}) {
   const parts = [];
   const cleanBody = String(nonRagBody || '').trim();
   if (cleanBody) parts.push(cleanBody);
   if (slotContent) parts.push(slotContent);
   if (parts.length === 0) return null;
+  const role = options?.role === 'system' ? 'system' : 'user';
   return {
-    role: 'user',
+    role,
     content: `${TRAY_HEADER_PREFIX}\n${parts.join('\n\n')}`,
   };
 }
@@ -990,6 +1120,7 @@ function projectSessionSurfaceRag({
 
   const replayedRagByAnchor = new Map(); // anchorId -> [fragment]
   const replayedLeafByAnchor = new Map(); // anchorId -> nonRagBody (string)
+  const replayedLeafRoleByAnchor = new Map(); // anchorId -> 'user' | 'system'
   const previousEntries = [];
   const stats = {
     replayedCount: 0,
@@ -1029,6 +1160,7 @@ function projectSessionSurfaceRag({
         }
         if (!replayedLeafByAnchor.has(frag.anchor)) {
           replayedLeafByAnchor.set(frag.anchor, frag.payload.text);
+          replayedLeafRoleByAnchor.set(frag.anchor, frag.role === 'system' ? 'system' : 'user');
           stats.replayedLeafCount += 1;
         }
         continue;
@@ -1277,9 +1409,12 @@ function projectSessionSurfaceRag({
   let currentEpochLeafMsg = null;
   let currentEpochNonTextTrays = [];
   if (isEpochDeltaReplay && canMoveTrayToTail) {
-    const { textTrayBodies, nonTextTrays } = collectLeafBodyParts(deferredTailTrays, extractedNoticeTexts);
+    const { textTrayBodies, nonTextTrays, leafRole } = collectLeafBodyParts(deferredTailTrays, extractedNoticeTexts);
     currentEpochNonTextTrays = nonTextTrays;
     const rawNonRagBody = textTrayBodies.join('\n\n');
+    const resolvedLeafRole = (leafRole === 'system' || replayedLeafRoleByAnchor.get(currentTurn.anchorId) === 'system')
+      ? 'system'
+      : 'user';
 
     // 按锚点时间顺序收集当前 Epoch 内已冻结回放的历史非 RAG 托盘叶，执行兜底结构块跨轮去重
     const orderedHistoricalLeafTexts = [];
@@ -1310,7 +1445,7 @@ function projectSessionSurfaceRag({
         anchor: currentTurn.anchorId,
         side: 'after',
         ordinal: 0,
-        role: 'user',
+        role: resolvedLeafRole,
         allowInMemoryPayload: true,
         payload: {
           text: currentNonRagBody,
@@ -1326,7 +1461,7 @@ function projectSessionSurfaceRag({
     const mergedSlotContent = mergedRagEntries.length > 0
       ? formatRagSlotContent(currentTurn.anchorId, mergedRagEntries, { mode: normalizedMode })
       : null;
-    currentEpochLeafMsg = formatEpochLeafMessage(mergedBody, mergedSlotContent);
+    currentEpochLeafMsg = formatEpochLeafMessage(mergedBody, mergedSlotContent, { role: resolvedLeafRole });
     if (currentEpochLeafMsg) {
       epochCurrentMessages.push(currentEpochLeafMsg);
       stats.tailLeafDelivered = true;
@@ -1437,7 +1572,9 @@ function projectSessionSurfaceRag({
         const histSlotContent = histRag.length > 0
           ? formatRagSlotContent(anchorId, histRag, { mode: normalizedMode })
           : null;
-        const histLeafMsg = formatEpochLeafMessage(histNonRag, histSlotContent);
+        const histLeafMsg = formatEpochLeafMessage(histNonRag, histSlotContent, {
+          role: replayedLeafRoleByAnchor.get(anchorId) || 'user',
+        });
         if (histLeafMsg) {
           nextMessages.push(histLeafMsg);
         }
@@ -1481,8 +1618,10 @@ module.exports = {
   deterministicContentDigest,
   computeRagScopeKey,
   isHostTrayMessage,
+  isStandaloneSystemReminderMessage,
   stripLeadingSystemNoticeFromContent,
   stripTrailingScreenshotArchiveFromContent,
+  stripTrailingSystemReminderFromContent,
   stripEmptyRetrievalEchoesFromTrayText,
   splitTrayStructuralBlocks,
   dedupeEpochTrayStructuralBlocks,

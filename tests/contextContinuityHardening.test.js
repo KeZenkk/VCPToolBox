@@ -732,3 +732,295 @@ test('阶段3-4: epoch_delta_replay 当本轮托盘非 RAG 结构块全部重复
   assert.equal(keepShot.dedupedBlocks, 0);
   assert.equal(keepShot.text, shot);
 });
+
+test('阶段5: 兼容 26a9f1c role=system 动态托盘（tail_ephemeral 单叶合并保留 system 角色 + epoch_delta_replay 回放与去重 + textPhase 瞬态识别与保护）', () => {
+  const { isEphemeralSystemInjectionText, segmentAtomicUnits } = require('../modules/backendCompaction/textPhase.js');
+
+  const ragBlock = '<!-- VCP_RAG_BLOCK_START {"dbName":"溟月","modifiers":"RiverMemo"} -->\n[检索引擎: RiverMemo V5]\n[检索到 1 条相关记忆]\n* [2026-12-21] - 溟月\n[17:00] 测试 gpt-6 system 托盘。\n    [路径: file:///溟月/2026-12-21-test.txt]\n[--- 检索结束 ---]\n<!-- VCP_RAG_BLOCK_END -->';
+  const sysPrompt = { role: 'system', content: '你是溟月。' };
+  const sysTray = {
+    role: 'system',
+    content: `[系统提示:]\n———VCP论坛模块———\n静态论坛说明正文内容\n——————\n${ragBlock}`,
+  };
+  const sysTrayOnlyStatic = {
+    role: 'system',
+    content: '[系统提示:]\n———VCP论坛模块———\n静态论坛说明正文内容\n——————',
+  };
+
+  // 1) tail_ephemeral：单叶合并且保留 role='system'（不降权成 user，也不抛出第二条独立托盘）
+  const teEngine = createHardeningEpochEngine('tail_ephemeral');
+  const teS = 's_sys_tray_te';
+  const teT = 't_sys_tray_te';
+  const teAnchors = [makeHardeningAnchor('sys_0', 'system', sysPrompt.content), makeHardeningAnchor('u_1', 'user', 'hi')];
+  const teRes = teEngine.projectSessionSurfaceRag({
+    messages: [sysPrompt, { role: 'user', content: 'hi' }, sysTray],
+    anchors: teAnchors,
+    sessionScope: teS,
+    trackScope: teT,
+  });
+  assert.equal(teRes.applied, true);
+  assert.equal(teRes.messages.length, 3, '应为 [Sys0, U1, Leaf(role=system)]，不额外抛出第二个托盘');
+  assert.equal(teRes.messages[2].role, 'system');
+  assert.ok(teRes.messages[2].content.startsWith('[系统提示:]\n'));
+  assert.ok(teRes.messages[2].content.includes('静态论坛说明正文内容'));
+  assert.ok(teRes.messages[2].content.includes('VCP_CCE_RAG_SLOT'));
+
+  // 2) epoch_delta_replay：首轮候选登记 role='system'，次轮原位回放 role='system' 且跨轮去重重复静态块
+  const epEngine = createHardeningEpochEngine('epoch_delta_replay');
+  const epStore = epEngine.getFragmentStore();
+  const epS = 's_sys_tray_ep';
+  const epT = 't_sys_tray_ep';
+  const ep1 = epEngine.projectSessionSurfaceRag({
+    messages: [sysPrompt, { role: 'user', content: 'hi' }, sysTray],
+    anchors: teAnchors,
+    sessionScope: epS,
+    trackScope: epT,
+  });
+  assert.equal(ep1.applied, true);
+  assert.equal(ep1.messages[2].role, 'system');
+  const leafCand = ep1.candidateEntries.find((e) => e.sourceKind === 'surface_leaf');
+  assert.ok(leafCand);
+  assert.equal(leafCand.role, 'system');
+
+  const prep = epStore.prepareCandidate({
+    sessionScope: epS, trackScope: epT, turnRef: 'a_1', baseRevision: 0, generation: 1, anchors: teAnchors, entries: ep1.candidateEntries,
+  });
+  epStore.acknowledgeCommit({
+    sessionScope: epS, trackScope: epT, commitAck: { candidateRef: prep.candidateRef, committedRevision: 1 }, responseAccepted: true,
+  });
+
+  const ep2Anchors = [...teAnchors, makeHardeningAnchor('a_1', 'assistant', 'ok'), makeHardeningAnchor('u_2', 'user', 'hi2')];
+  const ep2 = epEngine.projectSessionSurfaceRag({
+    messages: [sysPrompt, { role: 'user', content: 'hi' }, { role: 'assistant', content: 'ok' }, { role: 'user', content: 'hi2' }, sysTrayOnlyStatic],
+    anchors: ep2Anchors,
+    sessionScope: epS,
+    trackScope: epT,
+  });
+  assert.equal(ep2.applied, true);
+  assert.equal(ep2.messages[2].role, 'system', '历史回放叶必须保留 system 角色以保证跨轮字节+角色全等');
+  assert.equal(ep2.messages[2].content, ep1.messages[2].content);
+  assert.equal(ep2.stats.dedupedTrayStructuralBlocks, 1);
+  assert.equal(ep2.stats.tailLeafDelivered, false);
+  assert.equal(ep2.messages.length, 5, '应为 [Sys0, U1, Leaf1(system), A1, U2]，不挂空壳叶');
+
+  // 3) backendCompaction/textPhase：识别 system 角色动态托盘为瞬态注入，且仍保持 protected 不被自身折叠
+  const ephemSysText = '[系统提示:]\n<!-- VCP_CCE_SURFACE_LEAF -->\nbody';
+  assert.equal(isEphemeralSystemInjectionText(ephemSysText, 'system'), true);
+  assert.equal(isEphemeralSystemInjectionText('[系统提示:]\n————VCP元思维模块————\n$$x$$', 'system'), true);
+  assert.equal(isEphemeralSystemInjectionText('你是溟月，栖息在深海终端。', 'system'), false);
+  assert.equal(isEphemeralSystemInjectionText(ephemSysText, 'assistant'), false);
+
+  const units = segmentAtomicUnits([
+    sysPrompt,
+    { role: 'user', content: 'u1' },
+    { role: 'assistant', content: 'a1' },
+    { role: 'system', content: ephemSysText },
+    { role: 'user', content: 'u2' },
+  ]);
+  assert.equal(units[0].isEphemeralInjection, false);
+  assert.equal(units[0].protected, true);
+  assert.equal(units[3].isEphemeralInjection, true);
+  assert.equal(units[3].protected, true, 'system 动态托盘自身仍受 SYSTEM_ROLES 保护不被折叠');
+});
+
+test('阶段5: VCPTavern before_upstream 尾部 <system-reminder> 在 epoch_delta_replay 跨轮原字节重放（含零 RAG 与连续红灯不去重）', () => {
+  const {
+    splitTrayStructuralBlocks,
+    dedupeEpochTrayStructuralBlocks,
+  } = require('../modules/contextContinuity/surfaceProjection');
+  const mergeTailReminder = (base, body) => `${String(base).trimEnd()}\n\n<system-reminder>\n${body}\n</system-reminder>`;
+
+  const engine = createHardeningEpochEngine('epoch_delta_replay');
+  const store = engine.getFragmentStore();
+  const s = 's_tavern_reminder_ep';
+  const t = 't_tavern_reminder_ep';
+
+  const sysPrompt = { role: 'system', content: '你是溟月，栖息在深海终端。' };
+  const rawU1 = '帮我把这两个 PR 精合进本地双仓。';
+  const redLightBody = '【上下文高压红灯 | 392K / 500K (78%)】\n\n请先锁死进度并执行换窗三步曲：\n1. UpdateTodos 记清最新批次。\n2. TopicSponsor 预热新窗。';
+  const u1WithReminder = mergeTailReminder(rawU1, redLightBody);
+  assert.ok(u1WithReminder.includes('<system-reminder>'));
+
+  // 场景 A：本轮零 RAG、无 MemoryThinkingTray，仅 VCPTavern before_upstream 拼了 1.8KB 红灯 <system-reminder>
+  const turn1Anchors = [makeHardeningAnchor('u_1', 'user', rawU1)];
+  const proj1 = engine.projectSessionSurfaceRag({
+    messages: [sysPrompt, { role: 'user', content: u1WithReminder }],
+    anchors: turn1Anchors,
+    sessionScope: s,
+    trackScope: t,
+  });
+  assert.equal(proj1.applied, true, '零 RAG 但存在宿主 <system-reminder> 时也必须激活投影，严禁 noop 漏网');
+  assert.equal(proj1.stats.extractedNoticesCount, 1);
+  assert.equal(proj1.stats.tailLeafDelivered, true);
+  assert.equal(proj1.messages.length, 3, '应为 [Sys0, U1(干净原文), Leaf1([系统提示:] + <system-reminder>)]');
+  assert.equal(proj1.messages[1].content, rawU1, '持久 U1 必须剥回干净原文，与前端 history.json 逐字节一致');
+  assert.equal(proj1.messages[2].role, 'user');
+  assert.ok(proj1.messages[2].content.startsWith('[系统提示:]\n'));
+  assert.ok(proj1.messages[2].content.includes('<system-reminder>\n' + redLightBody + '\n</system-reminder>'));
+
+  // 确认候选叶入库（模拟前端 history.json 落盘 commitAck）
+  const leafCand = proj1.candidateEntries.find((e) => e.sourceKind === 'surface_leaf');
+  assert.ok(leafCand, '应登记 surface_leaf 候选供下轮原位重放');
+  const prep1 = store.prepareCandidate({
+    sessionScope: s,
+    trackScope: t,
+    turnRef: 'a_1',
+    baseRevision: 0,
+    generation: 1,
+    anchors: turn1Anchors,
+    entries: proj1.candidateEntries,
+  });
+  store.acknowledgeCommit({
+    sessionScope: s,
+    trackScope: t,
+    commitAck: { candidateRef: prep1.candidateRef, committedRevision: 1 },
+    responseAccepted: true,
+  });
+
+  // 场景 B：第 2 轮前端回放干净 rawU1 + A1，同时第 2 轮再次触发完全相同的红灯提醒
+  const rawU2 = '收到，顺手检查一下 git status。';
+  const u2WithSameReminder = mergeTailReminder(rawU2, redLightBody);
+  const turn2Anchors = [
+    ...turn1Anchors,
+    makeHardeningAnchor('a_1', 'assistant', '好的，已为你准备换窗交接单。'),
+    makeHardeningAnchor('u_2', 'user', rawU2),
+  ];
+  const proj2 = engine.projectSessionSurfaceRag({
+    messages: [
+      sysPrompt,
+      { role: 'user', content: rawU1 },
+      { role: 'assistant', content: '好的，已为你准备换窗交接单。' },
+      { role: 'user', content: u2WithSameReminder },
+    ],
+    anchors: turn2Anchors,
+    sessionScope: s,
+    trackScope: t,
+  });
+  assert.equal(proj2.applied, true);
+  assert.equal(proj2.messages.length, 6, '应为 [Sys0, U1, Leaf1(回放), A1, U2(干净), Leaf2(新红灯)]');
+  // 黄金铁律：第 2 轮前缀 [0..2] 与第 1 轮出站 [0..2] 100% 逐字节全等（根治 Stravia branched=1）
+  assert.deepEqual(proj2.messages.slice(0, 3), proj1.messages, '第 2 轮前缀必须与第 1 轮 100% 字节恒等');
+  assert.equal(proj2.messages[4].content, rawU2, 'U2 同样剥回干净原文');
+  assert.ok(
+    proj2.messages[5].content.includes('<system-reminder>\n' + redLightBody + '\n</system-reminder>'),
+    '第 2 轮新触发的 <system-reminder> 即使与第 1 轮文案相同也不应被托盘去重吞掉'
+  );
+
+  // 验证 splitTrayStructuralBlocks 将含空行的 <system-reminder> 视为单一不可去重原子围栏块
+  const multiParaReminder = `<system-reminder>\n第一段警告\n\n第二段步骤\n</system-reminder>`;
+  const blocks = splitTrayStructuralBlocks(`————VCP元思维模块————\n$$x$$\n————VCP元思考加载结束————\n\n${multiParaReminder}`);
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[1].key, 'fence:system_reminder');
+  assert.equal(blocks[1].dedupable, false);
+  assert.equal(blocks[1].text, multiParaReminder);
+  const deduped = dedupeEpochTrayStructuralBlocks(
+    `————VCP元思维模块————\n$$x$$\n————VCP元思考加载结束————\n\n${multiParaReminder}`,
+    [`————VCP元思维模块————\n$$x$$\n————VCP元思考加载结束————\n\n${multiParaReminder}`]
+  );
+  assert.equal(deduped.dedupedBlocks, 1, '重复元思考块应去重，但 <system-reminder> 保持原样交付');
+  assert.equal(deduped.text, multiParaReminder);
+});
+
+test('阶段5: 三重宿主装饰叠加、多模态图文/纯图、独立 push 与用户手写 <system-reminder> 防误伤（双模式）', () => {
+  const {
+    stripTrailingSystemReminderFromContent,
+    isStandaloneSystemReminderMessage,
+  } = require('../modules/contextContinuity/surfaceProjection');
+
+  const sysPrompt = { role: 'system', content: '你是溟月。' };
+  const noticeBlock = '[系统通知]\n距离上次对话已过去 12秒\n[系统通知结束]';
+  const archiveLine = '[本轮截图存档] file:///D:/tmp/shot.png';
+  const reminderBlock = '<system-reminder>\n【上下文黄灯预警·当前约 265K / 500K】\n</system-reminder>';
+
+  // 1) 三重装饰叠加（前导 [系统通知] + 尾部 [本轮截图存档] + 最外层 VCPTavern <system-reminder>）在 tail_ephemeral 下纯净剥离
+  const teEngine = createHardeningEpochEngine('tail_ephemeral');
+  const rawImgText = [
+    { type: 'text', text: '帮我看这张报错截图' },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+  ];
+  const decoratedImgText = [
+    { type: 'text', text: `${noticeBlock}\n\n帮我看这张报错截图` },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+    { type: 'text', text: `${archiveLine}\n\n${reminderBlock}` },
+  ];
+  const teAnchors = [makeHardeningAnchor('u_triple', 'user', rawImgText)];
+  const teRes = teEngine.projectSessionSurfaceRag({
+    messages: [sysPrompt, { role: 'user', content: decoratedImgText }],
+    anchors: teAnchors,
+    sessionScope: 's_triple',
+    trackScope: 't_triple',
+  });
+  assert.equal(teRes.applied, true);
+  assert.equal(teRes.stats.extractedNoticesCount, 1);
+  assert.deepEqual(teRes.messages[1].content, rawImgText, '三重装饰剥离后必须 100% 还原原始多模态数组');
+  assert.equal(teRes.messages.length, 3);
+  assert.ok(teRes.messages[2].content.includes(noticeBlock));
+  assert.ok(teRes.messages[2].content.includes(archiveLine));
+  assert.ok(teRes.messages[2].content.includes(reminderBlock));
+
+  // 2) 多模态 [text, image_url] 无截图存档时，VCPTavern._updateLastTextInContent 改写 content[0].text
+  const decoratedFirstText = [
+    { type: 'text', text: `帮我看这张报错截图\n\n${reminderBlock}` },
+    { type: 'image_url', image_url: { url: 'data:image/png;base64,AAAA' } },
+  ];
+  const strippedFirst = stripTrailingSystemReminderFromContent(decoratedFirstText);
+  assert.ok(strippedFirst);
+  assert.deepEqual(strippedFirst.strippedContent, rawImgText);
+  assert.equal(strippedFirst.reminderText, reminderBlock);
+
+  // 3) 纯图数组 [image_url] 经 VCPTavern 追加 standalone text part
+  const rawPureImg = [{ type: 'image_url', image_url: { url: 'data:image/png;base64,BBBB' } }];
+  const decoratedPureImg = [...rawPureImg, { type: 'text', text: reminderBlock }];
+  const strippedPureImg = stripTrailingSystemReminderFromContent(decoratedPureImg);
+  assert.ok(strippedPureImg);
+  assert.deepEqual(strippedPureImg.strippedContent, rawPureImg);
+
+  // 4) 用户正文前部手写 <system-reminder> 示例 + 后端尾巴追加真实 <system-reminder>：只剥末尾块，不吞用户正文
+  const userWithInlineSample = '请帮我修这个 <system-reminder>旧示例</system-reminder> 的解析';
+  const bothReminders = `${userWithInlineSample}\n\n${reminderBlock}`;
+  const epEngine = createHardeningEpochEngine('epoch_delta_replay');
+  const sampleRes = epEngine.projectSessionSurfaceRag({
+    messages: [sysPrompt, { role: 'user', content: bothReminders }],
+    anchors: [makeHardeningAnchor('u_sample', 'user', userWithInlineSample)],
+    sessionScope: 's_sample',
+    trackScope: 't_sample',
+  });
+  assert.equal(sampleRes.applied, true);
+  assert.equal(sampleRes.messages[1].content, userWithInlineSample, '严禁跨块吞并用户正文前部的 <system-reminder> 示例');
+  assert.ok(sampleRes.messages[2].content.includes(reminderBlock));
+
+  // 5) 用户自己手发末尾带 <system-reminder> 的消息（未经宿主注入）：双盲哈希直接命中，零误剥
+  const userOwnReminder = `这是我自己贴的：\n\n<system-reminder>\n手写内容\n</system-reminder>`;
+  const noStripRes = epEngine.projectSessionSurfaceRag({
+    messages: [sysPrompt, { role: 'user', content: userOwnReminder }],
+    anchors: [makeHardeningAnchor('u_own', 'user', userOwnReminder)],
+    sessionScope: 's_own',
+    trackScope: 't_own',
+  });
+  assert.equal(noStripRes.applied, false, '用户自己手写的 <system-reminder> 已包含在客户端锚点哈希中，绝不误剥');
+  assert.equal(noStripRes.messages[1].content, userOwnReminder);
+
+  // 6) VCPTavern tailMode='push' 独立推入的纯 <system-reminder> 宿主消息：被纳入冻结叶，而用户手发同形态消息不误收
+  const pushMsg = { role: 'user', content: reminderBlock };
+  assert.equal(isStandaloneSystemReminderMessage(pushMsg), true);
+  const pushRes = epEngine.projectSessionSurfaceRag({
+    messages: [sysPrompt, { role: 'user', content: '查下状态' }, pushMsg],
+    anchors: [makeHardeningAnchor('u_push', 'user', '查下状态')],
+    sessionScope: 's_push',
+    trackScope: 't_push',
+  });
+  assert.equal(pushRes.applied, true);
+  assert.equal(pushRes.messages.length, 3, '独立 push <system-reminder> 应并入 [系统提示:] 冻结叶而非残留裸消息');
+  assert.equal(pushRes.messages[1].content, '查下状态');
+  assert.ok(pushRes.messages[2].content.startsWith('[系统提示:]\n'));
+  assert.ok(pushRes.messages[2].content.includes(reminderBlock));
+  assert.ok(pushRes.candidateEntries.some((e) => e.sourceKind === 'surface_leaf'));
+
+  const userSentStandaloneRes = epEngine.projectSessionSurfaceRag({
+    messages: [sysPrompt, pushMsg],
+    anchors: [makeHardeningAnchor('u_self_push', 'user', reminderBlock)],
+    sessionScope: 's_self_push',
+    trackScope: 't_self_push',
+  });
+  assert.equal(userSentStandaloneRes.applied, false, '客户端锚点明确包含纯 <system-reminder> 消息时绝不当作宿主托盘吞掉');
+});

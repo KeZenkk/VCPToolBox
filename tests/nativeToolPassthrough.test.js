@@ -237,3 +237,230 @@ for (const viaTextTool of [false, true]) {
         assert.equal(result.completed, true);
     });
 }
+
+// =========================================================================
+// 原生 FC 纯 archery: no_reply 静默封口 & 零正文补答回归测试
+// =========================================================================
+const RealToolCallParser = require('../modules/vcpLoop/toolCallParser');
+
+function makeSilentSse(chunks) {
+    const payload = chunks
+        .map((c) => `data: ${JSON.stringify(c)}\n\n`)
+        .join('') + 'data: [DONE]\n\n';
+    return { ok: true, status: 200, body: Readable.from([Buffer.from(payload)]) };
+}
+
+function parseSseFrames(output) {
+    const frames = [];
+    for (const line of String(output || '').split(/\r?\n/)) {
+        if (!line.startsWith('data: ')) continue;
+        const raw = line.slice(6).trim();
+        if (!raw || raw === '[DONE]') continue;
+        frames.push(JSON.parse(raw));
+    }
+    return frames;
+}
+
+const silentDiaryArgs = JSON.stringify({
+    tool_name: 'DailyNote',
+    command: 'create',
+    fileName: '大睡理论翻红考据',
+    Content: '测试正文',
+    archery: 'no_reply',
+});
+
+const silentDiaryCall = {
+    index: 0,
+    id: 'call_diary_archery_1',
+    type: 'function',
+    function: { name: 'vcptools', arguments: silentDiaryArgs },
+};
+
+const diaryPluginManager = {
+    getPlugin: (name) => (name === 'DailyNote' ? { name: 'DailyNote' } : null),
+    getAllToolNames: () => ['DailyNote'],
+    isToolCallRequest: () => false,
+    messagePreprocessors: new Map(),
+};
+
+test('StreamHandler: 有正文 + 原生 FC 纯 archery:no_reply 时推送配对 vcp_tool_results 并正常停流', async () => {
+    let upstreamCalls = 0;
+    let executedCalls = 0;
+    const res = {
+        writableEnded: false,
+        destroyed: false,
+        output: '',
+        write(chunk, cb) { this.output += chunk; if (cb) cb(); return true; },
+        end() { this.writableEnded = true; },
+    };
+    const handler = new StreamHandler({
+        originalBody: { model: 'stravia/gemini-4-carbon', messages: [{ role: 'user', content: '聊聊大睡理论' }] },
+        initialLoopMessages: [{ role: 'user', content: '聊聊大睡理论' }],
+        abortController: new AbortController(),
+        ToolCallParser: RealToolCallParser,
+        pluginManager: diaryPluginManager,
+        ownsNativeVcpTools: true,
+        explicitlyHostedNativeFc: true,
+        maxVCPLoopStream: 3,
+        isToolResultError: () => false,
+        toolExecutor: {
+            execute: async (call) => {
+                executedCalls += 1;
+                assert.equal(call.name, 'DailyNote');
+                return { success: true, content: [{ type: 'text', text: '日记已写入 公共亚文化档案/大睡理论翻红考据.txt' }], raw: 'ok' };
+            },
+        },
+        fetchWithRetry: async () => {
+            upstreamCalls += 1;
+            throw new Error('unexpected extra upstream call when prose already exists');
+        },
+    });
+
+    const firstRes = makeSilentSse([
+        { choices: [{ index: 0, delta: { role: 'assistant', content: '这是给主人的完整正文回复。' }, finish_reason: null }] },
+        { choices: [{ index: 0, delta: { tool_calls: [silentDiaryCall] }, finish_reason: 'tool_calls' }] },
+    ]);
+
+    const outcome = await handler.handle({}, res, firstRes);
+    assert.equal(outcome.completed, true);
+    assert.equal(executedCalls, 1);
+    assert.equal(upstreamCalls, 0);
+
+    const frames = parseSseFrames(res.output);
+    const fcFrame = frames.find((f) => f.choices?.[0]?.delta?.vcp_tool_calls_complete === true);
+    const resultFrame = frames.find((f) => Array.isArray(f.choices?.[0]?.delta?.vcp_tool_results));
+    const stopFrame = frames.find((f) => f.choices?.[0]?.finish_reason === 'stop');
+
+    assert.ok(fcFrame, '应下发 vcp_tool_calls_complete');
+    assert.ok(resultFrame, '静默 archery:no_reply 完成后必须下发配对 vcp_tool_results');
+    assert.equal(resultFrame.choices[0].delta.vcp_tool_results[0].tool_call_id, 'call_diary_archery_1');
+    assert.match(resultFrame.choices[0].delta.vcp_tool_results[0].content, /DailyNote/);
+    assert.match(resultFrame.choices[0].delta.vcp_tool_results[0].content, /archery: no_reply/);
+    assert.ok(stopFrame, '有正文后纯 archery 仍应以 finish_reason=stop 正常收束');
+});
+
+test('StreamHandler: 零正文 + 原生 FC 纯 archery:no_reply 时不半路掐流，自动回灌静默摘要续答 1 轮补全正文', async () => {
+    const upstreamPayloads = [];
+    let executedCalls = 0;
+    const res = {
+        writableEnded: false,
+        destroyed: false,
+        output: '',
+        write(chunk, cb) { this.output += chunk; if (cb) cb(); return true; },
+        end() { this.writableEnded = true; },
+    };
+    const handler = new StreamHandler({
+        originalBody: { model: 'stravia/gemini-4-carbon', messages: [{ role: 'user', content: '聊聊大睡理论' }] },
+        initialLoopMessages: [{ role: 'user', content: '聊聊大睡理论' }],
+        abortController: new AbortController(),
+        ToolCallParser: RealToolCallParser,
+        pluginManager: diaryPluginManager,
+        ownsNativeVcpTools: true,
+        explicitlyHostedNativeFc: true,
+        maxVCPLoopStream: 3,
+        apiUrl: 'http://127.0.0.1:3000/v1',
+        apiKey: 'test-key',
+        isToolResultError: () => false,
+        toolExecutor: {
+            execute: async () => {
+                executedCalls += 1;
+                return { success: true, content: [{ type: 'text', text: '日记落盘成功' }], raw: 'ok' };
+            },
+        },
+        fetchWithRetry: async (_url, opts) => {
+            upstreamPayloads.push(JSON.parse(opts.body));
+            return makeSilentSse([
+                { choices: [{ index: 0, delta: { content: '补上给主人的正式大睡理论解析！' }, finish_reason: 'stop' }] },
+            ]);
+        },
+    });
+
+    const firstRes = makeSilentSse([
+        { choices: [{ index: 0, delta: { tool_calls: [silentDiaryCall] }, finish_reason: 'tool_calls' }] },
+    ]);
+
+    const outcome = await handler.handle({}, res, firstRes);
+    assert.equal(outcome.completed, true);
+    assert.equal(executedCalls, 1);
+    assert.equal(upstreamPayloads.length, 1);
+
+    const toolMsg = upstreamPayloads[0].messages.find((m) => m.role === 'tool' && m.tool_call_id === 'call_diary_archery_1');
+    assert.ok(toolMsg, '续答上游请求中必须包含配对的 role=tool 静默执行摘要');
+    assert.match(toolMsg.content, /尚未向用户输出回复正文/);
+    assert.match(outcome.aiText, /补上给主人的正式大睡理论解析/);
+});
+
+test('NonStreamHandler: 零正文 + 原生 FC 纯 archery:no_reply 时自动续答补全正文', async () => {
+    const upstreamPayloads = [];
+    let executedCalls = 0;
+    const res = new EventEmitter();
+    res.writableEnded = false;
+    res.destroyed = false;
+    res.setHeader = () => {};
+    res.status = () => res;
+    res.send = (buf) => {
+        res.bodyText = Buffer.isBuffer(buf) ? buf.toString('utf8') : String(buf);
+        res.writableEnded = true;
+    };
+    res.json = (obj) => {
+        res.bodyText = JSON.stringify(obj);
+        res.writableEnded = true;
+    };
+
+    const handler = new NonStreamHandler({
+        originalBody: { model: 'stravia/gemini-4-carbon', stream: false, messages: [{ role: 'user', content: '聊聊大睡理论' }] },
+        initialLoopMessages: [{ role: 'user', content: '聊聊大睡理论' }],
+        abortController: new AbortController(),
+        ToolCallParser: RealToolCallParser,
+        pluginManager: diaryPluginManager,
+        ownsNativeVcpTools: true,
+        maxVCPLoopNonStream: 3,
+        apiUrl: 'http://127.0.0.1:3000/v1',
+        apiKey: 'test-key',
+        isToolResultError: () => false,
+        toolExecutor: {
+            execute: async () => {
+                executedCalls += 1;
+                return { success: true, content: [{ type: 'text', text: '日记落盘成功' }], raw: 'ok' };
+            },
+        },
+        fetchWithRetry: async (_url, opts) => {
+            upstreamPayloads.push(JSON.parse(opts.body));
+            const payload = JSON.stringify({
+                id: 'chatcmpl-ns-recovered',
+                model: 'stravia/gemini-4-carbon',
+                choices: [{
+                    index: 0,
+                    message: { role: 'assistant', content: '非流式补答的正式正文。' },
+                    finish_reason: 'stop',
+                }],
+            });
+            return { ok: true, status: 200, arrayBuffer: async () => Buffer.from(payload), text: async () => payload, json: async () => JSON.parse(payload), headers: new Map() };
+        },
+    });
+
+    const firstPayload = JSON.stringify({
+        id: 'chatcmpl-ns-silent',
+        model: 'stravia/gemini-4-carbon',
+        choices: [{
+            index: 0,
+            message: {
+                role: 'assistant',
+                content: null,
+                tool_calls: [{ id: 'call_diary_archery_1', type: 'function', function: { name: 'vcptools', arguments: silentDiaryArgs } }],
+            },
+            finish_reason: 'tool_calls',
+        }],
+    });
+
+    const outcome = await handler.handle(
+        {},
+        res,
+        { ok: true, status: 200, arrayBuffer: async () => Buffer.from(firstPayload), text: async () => firstPayload, json: async () => JSON.parse(firstPayload), headers: new Map() }
+    );
+
+    assert.equal(outcome.completed, true);
+    assert.equal(executedCalls, 1);
+    assert.equal(upstreamPayloads.length, 1);
+    assert.match(outcome.aiText, /非流式补答的正式正文/);
+});

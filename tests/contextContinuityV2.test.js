@@ -35,29 +35,33 @@ test('T18: 双端协议协商校验（旧客户端/错版本/超限/提权伪锚
   // 缺能力
   assert.equal(cce.parseClientEnvelope({ contextContinuity: { version: 2, capabilities: [], topicRef: 't1', turnRef: 'r1', baseRevision: 0 } }).reason, 'missing_capabilities');
 
-  // 超限信封（256KB 上限；239+ 工具展开锚点约 70KB 必须合法放行）
-  const huge = 'x'.repeat(270 * 1024);
-  assert.equal(cce.parseClientEnvelope({ contextContinuity: { version: 2, capabilities: ['surface_replay'], topicRef: huge, turnRef: 'r1', baseRevision: 0 } }).reason, 'envelope_too_large');
-  const manyAnchors = Array.from({ length: 260 }, (_, idx) => ({
-    messageId: `m_${idx}`,
-    revision: `fnv:${String(idx).padStart(16, '0')}`,
+  // 360 锚点（>75KB，远高于旧 64KB 上限）应在扩容后的 256KB / 1024 锚点配额内正常放行
+  const longAnchors = Array.from({ length: 360 }, (_, i) => ({
+    messageId: `msg_1797000000000_${i % 2 === 0 ? 'user' : 'assistant'}_abcdef${i}`,
+    revision: `rev_${'a'.repeat(16)}_${i}`,
     ordinal: 0,
-    messageIndex: idx,
-    role: idx === 0 ? 'system' : (idx % 2 === 1 ? 'user' : 'assistant'),
-    contentHash: `fnv:${String(idx).padStart(16, '0')}`,
+    messageIndex: i,
+    role: i % 2 === 0 ? 'user' : 'assistant',
+    contentHash: 'h'.repeat(64),
   }));
-  const largeOk = cce.parseClientEnvelope({
+  const longEnv = {
     contextContinuity: {
       version: 2,
-      capabilities: ['surface_replay', 'commit_ack'],
-      topicRef: 'agent:long-topic',
-      turnRef: 'turn-long',
-      baseRevision: 5,
-      anchors: manyAnchors,
+      capabilities: ['surface_replay', 'header_candidate'],
+      topicRef: 'agent:long_topic',
+      branchRef: 'main',
+      turnRef: 'turn_260',
+      baseRevision: 12,
+      windowGeneration: 1,
+      anchors: longAnchors,
     },
-  });
-  assert.equal(largeOk.accepted, true);
-  assert.equal(largeOk.envelope.anchors.length, 260);
+  };
+  assert.ok(Buffer.byteLength(JSON.stringify(longEnv.contextContinuity), 'utf8') > 64 * 1024);
+  assert.equal(cce.parseClientEnvelope(longEnv).accepted, true);
+
+  // 超限信封（> 256KB）
+  const huge = 'x'.repeat(270 * 1024);
+  assert.equal(cce.parseClientEnvelope({ contextContinuity: { version: 2, capabilities: ['surface_replay'], topicRef: huge, turnRef: 'r1', baseRevision: 0 } }).reason, 'envelope_too_large');
 
   // 伪造权限字段提权 → 直接拒绝
   const privRes = cce.parseClientEnvelope({
@@ -431,4 +435,46 @@ test('T28: 安全回退保留权威忘记规则、总熔断清零与管理端 re
   } finally {
     await new Promise((r) => srv.close(r));
   }
+});
+
+test('P4b ragMode: parseClientEnvelope 透传合法 ragMode，缺省/auto/非法安全回退 null', () => {
+  const { parseClientEnvelope } = require('../modules/contextContinuity/protocol');
+  const base = {
+    version: 2,
+    capabilities: ['surface_replay'],
+    topicRef: 'agent:topic',
+    turnRef: 'turn_1',
+    baseRevision: 0,
+    windowGeneration: 1,
+    anchors: [],
+  };
+  const okEpoch = parseClientEnvelope({ contextContinuity: { ...base, ragMode: 'epoch_delta_replay' } });
+  assert.equal(okEpoch.accepted, true);
+  assert.equal(okEpoch.envelope.ragMode, 'epoch_delta_replay');
+
+  const okAuto = parseClientEnvelope({ contextContinuity: { ...base, ragMode: 'auto' } });
+  assert.equal(okAuto.accepted, true);
+  assert.equal(okAuto.envelope.ragMode, null);
+
+  const okBad = parseClientEnvelope({ contextContinuity: { ...base, ragMode: 'invalid_mode' } });
+  assert.equal(okBad.accepted, true);
+  assert.equal(okBad.envelope.ragMode, null);
+});
+
+test('P4b candidateReceipt TTL: 默认 1800s 且支持对齐 sessionSurface 至 7200s 上限，防止长工具轮超时丢失 commitAck', () => {
+  const { buildCandidateReceipt, PROTOCOL_LIMITS } = require('../modules/contextContinuity/protocol');
+  assert.equal(PROTOCOL_LIMITS.defaultCandidateTtlSeconds, 1800);
+  assert.equal(PROTOCOL_LIMITS.maxCandidateTtlSeconds, 7200);
+  assert.equal(PROTOCOL_LIMITS.maxAnchors, 1024);
+  assert.equal(PROTOCOL_LIMITS.maxEnvelopeBytes, 256 * 1024);
+
+  const now = 1_700_000_000_000;
+  const defReceipt = buildCandidateReceipt({ turnRef: 't1', candidateRef: 'cand_1', baseRevision: 0, now });
+  assert.equal(defReceipt.expiresAt, now + 1800 * 1000);
+
+  const alignedReceipt = buildCandidateReceipt({ turnRef: 't2', candidateRef: 'cand_2', baseRevision: 1, ttlSeconds: 3600, now });
+  assert.equal(alignedReceipt.expiresAt, now + 3600 * 1000);
+
+  const clampedReceipt = buildCandidateReceipt({ turnRef: 't3', candidateRef: 'cand_3', baseRevision: 2, ttlSeconds: 99999, now });
+  assert.equal(clampedReceipt.expiresAt, now + 7200 * 1000);
 });

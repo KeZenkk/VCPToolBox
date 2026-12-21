@@ -21,7 +21,7 @@ function parseSseFrames(writes) {
     .map(l => JSON.parse(l.slice(5).trim()));
 }
 
-test('StreamHandler emits vcp_reasoning_content on final stop chunk for both single-hop and multi-hop turns, and suppresses on empty body', async () => {
+test('StreamHandler emits vcp_reasoning_content on final stop chunk for both single-hop and multi-hop turns, suppresses on empty body, and avoids duplicate on native archery', async () => {
   // 1. Multi-hop hosted native FC turn: Hop 1 tool_calls -> Hop 2 final stop
   {
     const controller = new AbortController();
@@ -224,5 +224,65 @@ test('StreamHandler emits vcp_reasoning_content on final stop chunk for both sin
     const finalStopFrame = frames.find(f => String(f.id || '').startsWith('chatcmpl-VCP-final-stop-'));
     assert.ok(finalStopFrame);
     assert.equal(finalStopFrame.choices[0].delta.vcp_reasoning_content, leafSig);
+  }
+
+  // 5. Native FC pure archery with visible prose keeps reasoning on vcp_tool_calls_complete, emits silent vcp_tool_results, and does NOT duplicate reasoning on final-stop
+  {
+    const controller = new AbortController();
+    const writes = [];
+    const baseBody = { model: 'gemini-4-carbon', messages: [{ role: 'user', content: 'hi' }], requestId: 'req-native-archery' };
+    const fc = resolveNativeVcpTools(withNativeToolDebug(baseBody, 'true'), { hostedNativeFc: 'vcptools-v1' }, false, 'false');
+    const nativeSig = '[Stravia · Thinking · NativeArchery]\n原生静默日记\n[/Stravia][Stravia · Ref · NativeArcheryRef]';
+    const resp = makeSseResponse([
+      { choices: [{ index: 0, delta: { reasoning_content: nativeSig }, finish_reason: null }] },
+      { choices: [{ index: 0, delta: { content: '正文已交付。' }, finish_reason: null }] },
+      {
+        choices: [{
+          index: 0,
+          delta: {
+            tool_calls: [{
+              index: 0,
+              id: 'call_silent_1',
+              type: 'function',
+              function: { name: 'vcptools', arguments: '{"tool_name":"DailyNote","archery":"no_reply","Content":"记一笔"}' },
+            }],
+          },
+          finish_reason: 'tool_calls',
+        }],
+      },
+    ]);
+    const ctx = {
+      originalBody: fc.body,
+      pluginManager: { getPlugin: name => (name === 'DailyNote' ? { name: 'DailyNote' } : null), messagePreprocessors: new Map() },
+      abortController: controller,
+      ownsNativeVcpTools: fc.owned,
+      explicitlyHostedNativeFc: fc.explicitlyHosted,
+      reasoningToContentEnabled: true,
+      reasoningToContentModel: 'gemini',
+      reasoningTag: 'think',
+      ToolCallParser,
+      toolExecutor: {
+        execute: async () => ({ success: true, raw: 'ok', content: [{ type: 'text', text: 'diary saved' }] }),
+        executeAll: async () => [],
+      },
+      isToolResultError: () => false,
+    };
+    const res = {
+      writableEnded: false,
+      destroyed: false,
+      write(v, cb) { writes.push(v); cb?.(); },
+      end() { this.writableEnded = true; },
+    };
+    const outcome = await new StreamHandler(ctx).handle({}, res, resp);
+    assert.equal(outcome.completed, true);
+    const frames = parseSseFrames(writes);
+    const fcFrame = frames.find(f => f.choices?.[0]?.delta?.vcp_tool_calls_complete === true);
+    assert.ok(fcFrame);
+    assert.equal(fcFrame.choices[0].delta.vcp_reasoning_content, nativeSig);
+    const resultsFrame = frames.find(f => Array.isArray(f.choices?.[0]?.delta?.vcp_tool_results));
+    assert.ok(resultsFrame, 'expected silent native vcp_tool_results sealing frame');
+    const finalStopFrame = frames.find(f => String(f.id || '').startsWith('chatcmpl-VCP-final-stop-'));
+    assert.ok(finalStopFrame);
+    assert.equal(finalStopFrame.choices[0].delta.vcp_reasoning_content, undefined);
   }
 });

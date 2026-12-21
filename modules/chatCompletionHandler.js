@@ -1952,6 +1952,7 @@ class ChatCompletionHandler {
                   trackScope: cceTrackScope,
                   routeUrl: apiUrl || '',
                   model: finalUpstreamBody.model || requestedModelName || '',
+                  ragMode: cceProtocolState.ragMode || null,
                   allowMoveEphemeralTrayTail: true,
                 });
                 if (surfaceProj && Array.isArray(surfaceProj.candidateEntries)) {
