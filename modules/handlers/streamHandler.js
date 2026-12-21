@@ -1206,7 +1206,11 @@ class StreamHandler {
         content: currentAIContentForLoop || null,
         ...(nativeReasoning ? { reasoning_content: nativeReasoning } : {}),
         tool_calls: nativeTurn.calls
-      } : { role: 'assistant', content: currentAIContentForLoop }];
+      } : {
+        role: 'assistant',
+        content: currentAIContentForLoop,
+        ...(nativeReasoning ? { reasoning_content: nativeReasoning } : {}),
+      }];
       if (enableRoleDivider && enableRoleDividerInLoop) {
         assistantMessages = roleDivider.process(assistantMessages, {
           ignoreList: roleDividerIgnoreList,
@@ -1359,12 +1363,26 @@ class StreamHandler {
               })}\n\n`);
             }
             if (!lastTurnSawNativeToolCall) {
+              const finalReasoning = (
+                !lastAIResponseData?.invalidOwnedNativeTurn &&
+                !lastAIResponseData?.streamAborted &&
+                !lastAIResponseData?.malformedFunctionCall &&
+                Boolean(currentAIContentForLoop && currentAIContentForLoop.trim()) &&
+                typeof lastAIResponseData?.message?.reasoning_content === 'string' &&
+                lastAIResponseData.message.reasoning_content
+              ) ? lastAIResponseData.message.reasoning_content : '';
               const finalChunkPayload = {
                 id: `chatcmpl-VCP-final-stop-${Date.now()}`,
                 object: 'chat.completion.chunk',
                 created: Math.floor(Date.now() / 1000),
                 model: originalBody.model,
-                choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+                choices: [{
+                  index: 0,
+                  delta: {
+                    ...(finalReasoning ? { vcp_reasoning_content: finalReasoning } : {}),
+                  },
+                  finish_reason: 'stop',
+                }],
               };
               res.write(`data: ${JSON.stringify(finalChunkPayload)}\n\n`);
             } else if (!['tool_calls', 'function_call'].includes(lastTurnFinishReason)) {
@@ -1585,10 +1603,24 @@ class StreamHandler {
         emitToolBatch();
         if (!res.writableEnded && !res.destroyed) {
           try {
+            const finalReasoning = (
+              !lastAIResponseData?.invalidOwnedNativeTurn &&
+              !lastAIResponseData?.streamAborted &&
+              !lastAIResponseData?.malformedFunctionCall &&
+              Boolean(currentAIContentForLoop && currentAIContentForLoop.trim()) &&
+              typeof lastAIResponseData?.message?.reasoning_content === 'string' &&
+              lastAIResponseData.message.reasoning_content
+            ) ? lastAIResponseData.message.reasoning_content : '';
             res.write(`data: ${JSON.stringify({
               id: `chatcmpl-VCP-final-stop-${Date.now()}`,
               object: 'chat.completion.chunk',
-              choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+              choices: [{
+                index: 0,
+                delta: {
+                  ...(finalReasoning ? { vcp_reasoning_content: finalReasoning } : {}),
+                },
+                finish_reason: 'stop',
+              }],
             })}\n\n`);
             res.write('data: [DONE]\n\n', () => {
               try { res.end(); } catch (e) { }

@@ -1116,6 +1116,9 @@ class ChatCompletionHandler {
     try {
       if (continuityEngine && typeof continuityEngine.parseClientEnvelope === 'function') {
         const parsedEnv = continuityEngine.parseClientEnvelope(vcpchatExtensions);
+        if (parsedEnv && !parsedEnv.accepted && parsedEnv.reason && parsedEnv.reason !== 'legacy_client') {
+          console.warn(`[CCE v2] Envelope rejected: reason=${parsedEnv.reason}`);
+        }
         if (parsedEnv && parsedEnv.accepted && parsedEnv.envelope) {
           cceProtocolState = parsedEnv.envelope;
           const engCfg = typeof continuityEngine.getConfig === 'function' ? continuityEngine.getConfig() : null;
@@ -1999,6 +2002,7 @@ class ChatCompletionHandler {
                       turnRef: cceProtocolState.turnRef,
                       candidateRef: cand.candidateRef,
                       baseRevision: cceProtocolState.baseRevision,
+                      ttlSeconds: engCfg?.sessionSurface?.ttlSeconds,
                     });
                     res.setHeader('X-VCP-CCE-Candidate', JSON.stringify(receipt));
                   }
