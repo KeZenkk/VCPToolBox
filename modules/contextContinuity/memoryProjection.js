@@ -25,6 +25,7 @@ const {
 const RAG_BLOCK_START_RE = /^<!--\s*VCP_RAG_BLOCK_START\s+(\{[\s\S]*?\})\s*-->([\s\S]*?)<!--\s*VCP_RAG_BLOCK_END\s*-->$/;
 const RAG_DELTA_TAG = 'VCP_RAG_DELTA';
 const RAG_DELTA_END_TAG = '<!-- VCP_RAG_DELTA_END -->';
+const EMPTY_RAG_BODY_RE = /\[检索到\s*0\s*条|共找到\s*0\s*条|未检索到|没有找到直接相关的(?:记忆|知识)片段|\[\[未找到相关记忆\]\]|\[\[知识库为空\]\]/;
 
 const ERROR_BODY_PATTERNS = [
   /\[(?:RAG\s*)?(?:ERROR|刷新失败|检索失败)\]/i,
@@ -82,7 +83,8 @@ function extractRagEntries(body) {
       if (current) entries.push(current);
       current = [line];
     } else if (current) {
-      if (line.trim() === '[--- 检索结束 ---]') {
+      const trimmedLine = line.trim();
+      if (trimmedLine === '[--- 检索结束 ---]' || trimmedLine === '[--- 记忆片段结束 ---]' || trimmedLine === '[--- 知识库检索结束 ---]') {
         entries.push(current);
         current = null;
       } else {
@@ -94,7 +96,7 @@ function extractRagEntries(body) {
 
   if (entries.length === 0) {
     const bodyTrimmed = normalized.trim();
-    if (!bodyTrimmed || /\[检索到\s*0\s*条|未检索到/.test(bodyTrimmed)) return [];
+    if (!bodyTrimmed || EMPTY_RAG_BODY_RE.test(bodyTrimmed)) return [];
     const hash = shortHash(bodyTrimmed);
     return [{ id: `raw:${hash}`, text: bodyTrimmed, hash, hasStableId: false }];
   }

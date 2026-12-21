@@ -34,10 +34,26 @@ const RAG_SURFACE_MODES = Object.freeze({
 const SURFACE_LEAF_SOURCE_KIND = 'surface_leaf';
 const SURFACE_LEAF_SCOPE = 'surface:leaf';
 const LEADING_SYSTEM_NOTICE_RE = /^\s*\[系统通知[:：]?\][\s\S]*?\[系统通知结束\]\s*/;
+const TRAILING_SCREENSHOT_ARCHIVE_INLINE_RE = /\r?\n[ \t]*(\[本轮截图存档\][ \t]+file:\/\/\/[^\r\n]+)[ \t]*$/;
+const STANDALONE_SCREENSHOT_ARCHIVE_RE = /^[ \t]*(\[本轮截图存档\][ \t]+file:\/\/\/[^\r\n]+)[ \t]*$/;
 const EMPTY_RAG_DIVIDER_RE = /^[—─\-=]{3,}\s*以上是过往记忆区\s*[—─\-=]{3,}$/;
 const EMPTY_RAG_LABEL_PREFIX_RE = /^[^\n]{1,64}[:：]\s*$/;
 const EMPTY_RAG_STANDALONE_LABEL_RE = /^(?:这是)?[^\n:：]{1,64}(?:日记本|知识库|记忆库|记忆区)\s*[:：]\s*$/;
 const EMPTY_RAG_TRAILING_PUNCT_RE = /^[ \t]*[。.．;；]?[ \t]*$/;
+// 独立（非 VCP_RAG_BLOCK 包裹）的空检索回声区块与单行（如 TDBPlaceholderProcessor / AIMemoHandler / 未包裹记忆片段回声）
+const EMPTY_RETRIEVAL_ECHO_BLOCK_RE = /(?:^|\r?\n)[ \t]*\[---\s*(?:TDB\s*冷知识库检索[^\r\n\]]*|从"[^"\r\n]+"中检索到的相关记忆片段|"[^"\r\n]+"\s*(?:多时间感知检索结果|语义组增强检索结果))\s*---\][ \t]*\r?\n(?:(?!\[---|\*\s*\[)[^\r\n]*\r?\n){0,4}[ \t]*(?:没有找到直接相关的(?:记忆|知识)片段[。.！!]?|\[检索到\s*0\s*条[^\r\n\]]*\])[ \t]*(?:\r?\n[ \t]*没有找到直接相关的(?:记忆|知识)片段[。.！!]?[ \t]*)?\r?\n[ \t]*\[---\s*(?:记忆片段结束|知识库检索结束|检索结束)\s*---\][ \t]*(?=\r?\n|$)/g;
+const EMPTY_RETRIEVAL_ECHO_LINE_RE = /^(?:这是我获取的所有相关知识\/记忆\[\[(?:未找到相关记忆|知识库为空)\]\]|没有找到直接相关的(?:记忆|知识)片段[。.！!]?)$/;
+
+// epoch_delta_replay 非 RAG 托盘结构块边界识别器
+const TRAY_FENCE_NOTICE_START_RE = /^\s*\[系统通知[:：]?\]\s*$/;
+const TRAY_FENCE_NOTICE_END_RE = /^\s*\[系统通知结束\]\s*$/;
+const TRAY_FENCE_META_START_RE = /^[—─\-]{3,}\s*VCP元思维模块\s*[—─\-]{3,}$/;
+const TRAY_FENCE_META_END_RE = /^[—─\-]{3,}\s*VCP元思考加载结束\s*[—─\-]{3,}$/;
+const TRAY_FENCE_FORUM_START_RE = /^[—─\-]{3,}\s*VCP论坛模块\s*[—─\-]{3,}$/;
+const TRAY_FENCE_DASH_CLOSE_RE = /^[—─\-]{4,}$/;
+const TRAY_HEADED_SECTION_RE = /^[—─\-]{3,}\s*\[([^\]]+)\]\s*[—─\-]{3,}$/;
+const TRAY_MD_H1_RE = /^#\s+(.+)$/;
+const TRAY_NON_DEDUP_ANCHOR_RE = /^\[本轮截图存档\]/;
 
 function shaShort(text, len = 12) {
   return crypto.createHash('sha256').update(String(text ?? ''), 'utf8').digest('hex').slice(0, len);
@@ -145,6 +161,86 @@ function stripLeadingSystemNoticeFromContent(content) {
 }
 
 /**
+ * 从消息 content（string 或多模态数组的末尾 text part）中尝试剥离 ScreenshotArchiver 注入的
+ * `[本轮截图存档] file:///...` 尾部装饰。
+ * 仅用于与客户端锚点哈希双盲对拍后确认属宿主注入，绝不误伤用户正文。
+ */
+function stripTrailingScreenshotArchiveFromContent(content) {
+  if (typeof content === 'string') {
+    const match = content.match(TRAILING_SCREENSHOT_ARCHIVE_INLINE_RE);
+    if (!match) return null;
+    const archiveText = match[1].trim();
+    const strippedContent = content.slice(0, match.index);
+    if (!archiveText || !strippedContent.trim()) return null;
+    return { archiveText, strippedContent };
+  }
+  if (Array.isArray(content) && content.length > 0) {
+    const lastIdx = content.length - 1;
+    const lastPart = content[lastIdx];
+    if (!lastPart || lastPart.type !== 'text' || typeof lastPart.text !== 'string') {
+      return null;
+    }
+    const standaloneMatch = lastPart.text.match(STANDALONE_SCREENSHOT_ARCHIVE_RE);
+    if (standaloneMatch) {
+      if (content.length <= 1) return null;
+      const archiveText = standaloneMatch[1].trim();
+      if (!archiveText) return null;
+      return {
+        archiveText,
+        strippedContent: content.slice(0, lastIdx),
+      };
+    }
+    const inlineMatch = lastPart.text.match(TRAILING_SCREENSHOT_ARCHIVE_INLINE_RE);
+    if (!inlineMatch) return null;
+    const archiveText = inlineMatch[1].trim();
+    const nextText = lastPart.text.slice(0, inlineMatch.index);
+    if (!archiveText) return null;
+    const nextParts = content.slice();
+    if (nextText.length > 0) {
+      nextParts[lastIdx] = { ...lastPart, text: nextText };
+    } else if (nextParts.length > 1) {
+      nextParts.splice(lastIdx, 1);
+    } else {
+      return null;
+    }
+    return { archiveText, strippedContent: nextParts };
+  }
+  return null;
+}
+
+/**
+ * 构造用户消息的宿主装饰剥离候选（最小改动优先）：
+ * 1) 仅剥前导 [系统通知]；
+ * 2) 先剥前导 [系统通知] + 再剥尾部 [本轮截图存档]（恢复图文轮 notice 剥离）；
+ * 3) 仅剥尾部 [本轮截图存档]（无 notice 但有截图存档的图文轮）。
+ * 所有候选都必须通过客户端原始锚点 contentHash 双盲核验才会生效。
+ */
+function buildStrippedUserDecorationCandidates(content) {
+  const candidates = [];
+  const noticeOnly = stripLeadingSystemNoticeFromContent(content);
+  if (noticeOnly) {
+    candidates.push(noticeOnly);
+    const noticeAndArchive = stripTrailingScreenshotArchiveFromContent(noticeOnly.strippedContent);
+    if (noticeAndArchive) {
+      candidates.push({
+        noticeText: `${noticeOnly.noticeText}\n\n${noticeAndArchive.archiveText}`,
+        strippedContent: noticeAndArchive.strippedContent,
+        extractedArchiveText: noticeAndArchive.archiveText,
+      });
+    }
+  }
+  const archiveOnly = stripTrailingScreenshotArchiveFromContent(content);
+  if (archiveOnly) {
+    candidates.push({
+      noticeText: archiveOnly.archiveText,
+      strippedContent: archiveOnly.strippedContent,
+      extractedArchiveText: archiveOnly.archiveText,
+    });
+  }
+  return candidates;
+}
+
+/**
  * 将最终预处理后的 messages[] 与客户端上报的稳定 anchors[] 精准配对。
  * 预处理阶段可能插入 1 条或多条宿主托盘消息（MemoryThinkingTray），配对时跳过宿主插入消息，
  * 优先按 role + contentHash 顺序对齐，并在 extractSystemNotice=true 时识别经哈希核验的宿主 [系统通知] 前缀。
@@ -193,31 +289,40 @@ function mapMessagesToClientAnchors(messages, clientAnchors = [], options = {}) 
     const msgRawHash = deterministicContentDigest(extractMessageText(msg?.content));
     const hashMatches = (candHash) => candHash === msgCanonicalHash || candHash === msgRawHash;
 
-    // 仅当剥离前不匹配客户端锚点哈希、剥离前导 [系统通知] 后恰好匹配锚点哈希时才认定为宿主注入
-    let noticeStripped = null;
+    // 仅当剥离前不匹配客户端锚点哈希、剥离宿主装饰（[系统通知] 和/或 [本轮截图存档]）后
+    // 恰好匹配锚点哈希时才认定为宿主注入，绝不误伤用户正文。
+    let decorationCandidates = null;
     const tryMatchStrippedNotice = (cand) => {
-      if (!extractSystemNotice || msgRole !== 'user' || !cand?.contentHash) return false;
-      if (hashMatches(cand.contentHash)) return false;
-      if (noticeStripped === null) {
-        noticeStripped = stripLeadingSystemNoticeFromContent(msg.content) || false;
+      if (!extractSystemNotice || msgRole !== 'user' || !cand?.contentHash) return null;
+      if (hashMatches(cand.contentHash)) return null;
+      if (decorationCandidates === null) {
+        decorationCandidates = buildStrippedUserDecorationCandidates(msg.content);
       }
-      if (!noticeStripped) return false;
-      const strippedMsg = { ...msg, content: noticeStripped.strippedContent };
-      const sCanon = deterministicMessageDigest(strippedMsg);
-      const sRaw = deterministicContentDigest(extractMessageText(noticeStripped.strippedContent));
-      return cand.contentHash === sCanon || cand.contentHash === sRaw;
+      for (const item of decorationCandidates) {
+        const strippedMsg = { ...msg, content: item.strippedContent };
+        const sCanon = deterministicMessageDigest(strippedMsg);
+        const sRaw = deterministicContentDigest(extractMessageText(item.strippedContent));
+        if (cand.contentHash === sCanon || cand.contentHash === sRaw) {
+          return item;
+        }
+      }
+      return null;
     };
 
     // 先检查精确对齐（当前游标 role 匹配，且若非 system 则优先匹配 contentHash）
     let matchedAnchorIdx = -1;
-    let matchedViaStrippedNotice = false;
+    let matchedDecoration = null;
     const direct = clientAnchors[aCursor];
     if (direct && direct.role === msgRole && (msgIdx < leadingSystemCount || !direct.contentHash || hashMatches(direct.contentHash))) {
       matchedAnchorIdx = aCursor;
-    } else if (direct && direct.role === msgRole && tryMatchStrippedNotice(direct)) {
-      matchedAnchorIdx = aCursor;
-      matchedViaStrippedNotice = true;
-    } else {
+    } else if (direct && direct.role === msgRole) {
+      const dec = tryMatchStrippedNotice(direct);
+      if (dec) {
+        matchedAnchorIdx = aCursor;
+        matchedDecoration = dec;
+      }
+    }
+    if (matchedAnchorIdx === -1) {
       // 在小窗口内向前探测精确 role+hash 匹配（兼容少量预处理插槽）
       const lookaheadLimit = Math.min(clientAnchors.length, aCursor + 6);
       for (let k = aCursor; k < lookaheadLimit; k++) {
@@ -226,10 +331,13 @@ function mapMessagesToClientAnchors(messages, clientAnchors = [], options = {}) 
           matchedAnchorIdx = k;
           break;
         }
-        if (cand && cand.role === msgRole && tryMatchStrippedNotice(cand)) {
-          matchedAnchorIdx = k;
-          matchedViaStrippedNotice = true;
-          break;
+        if (cand && cand.role === msgRole) {
+          const dec = tryMatchStrippedNotice(cand);
+          if (dec) {
+            matchedAnchorIdx = k;
+            matchedDecoration = dec;
+            break;
+          }
         }
       }
       // system 消息经过占位符展开后哈希必然与客户端原文不同，按 role 兜底绑定
@@ -244,8 +352,8 @@ function mapMessagesToClientAnchors(messages, clientAnchors = [], options = {}) 
       if (anchor.messageId) {
         anchorToIndex.set(String(anchor.messageId), msgIdx);
       }
-      if (matchedViaStrippedNotice && noticeStripped) {
-        extractedNoticesByMsgIndex.set(msgIdx, noticeStripped);
+      if (matchedDecoration) {
+        extractedNoticesByMsgIndex.set(msgIdx, matchedDecoration);
       }
       aCursor = matchedAnchorIdx + 1;
     }
@@ -299,7 +407,250 @@ function parseTrustedRagBlocksInText(text) {
 }
 
 /**
- * 从文本中精确移除指定的 [start, end) 区间，可选同步清理因剥离 RAG 块而残留的空壳标题行与记忆区收尾分隔线。
+ * 清理宿主托盘中的独立空检索回声（如 TDB 冷知识库空检索块、未包裹的空记忆片段框、
+ * AIMemo「[[未找到相关记忆]] / [[知识库为空]]」单行回声），并顺带清除因此悬空的日记本/知识库标题行。
+ * 仅对宿主托盘文本运行，绝不触碰普通用户或助手正文。
+ */
+function stripEmptyRetrievalEchoesFromTrayText(text, options = {}) {
+  if (typeof text !== 'string' || !text) return '';
+  const stripEmptyRagHeaders = options.stripEmptyRagHeaders !== false;
+  if (!stripEmptyRagHeaders) return text;
+
+  let strippedEchoes = 0;
+  let strippedHeaders = 0;
+
+  EMPTY_RETRIEVAL_ECHO_BLOCK_RE.lastIndex = 0;
+  let out = text.replace(EMPTY_RETRIEVAL_ECHO_BLOCK_RE, () => {
+    strippedEchoes += 1;
+    return '\n';
+  });
+
+  const lines = out.split(/\r?\n/);
+  const filtered = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (EMPTY_RETRIEVAL_ECHO_LINE_RE.test(trimmed)) {
+      strippedEchoes += 1;
+      continue;
+    }
+    filtered.push(line);
+  }
+  out = filtered.join('\n');
+
+  // 若确实清理了独立空检索回声，进一步清理因此悬空的孤立标题行与过往记忆区横线
+  if (strippedEchoes > 0) {
+    const postLines = out.split(/\r?\n/);
+    const cleanedLines = [];
+    for (const line of postLines) {
+      const trimmed = line.trim();
+      if (EMPTY_RAG_DIVIDER_RE.test(trimmed) || EMPTY_RAG_STANDALONE_LABEL_RE.test(trimmed)) {
+        strippedHeaders += 1;
+        continue;
+      }
+      cleanedLines.push(line);
+    }
+    out = cleanedLines.join('\n');
+  }
+
+  if (options.meta && typeof options.meta === 'object') {
+    options.meta.strippedEmptyRetrievalEchoes = (options.meta.strippedEmptyRetrievalEchoes || 0) + strippedEchoes;
+    options.meta.strippedEmptyHeaders = (options.meta.strippedEmptyHeaders || 0) + strippedHeaders;
+  }
+
+  if (strippedEchoes === 0) return text;
+
+  const normalized = out.replace(/\n{3,}/g, '\n\n').trim();
+  if (!normalized || normalized === TRAY_HEADER_PREFIX) {
+    return '';
+  }
+  return normalized;
+}
+
+function hasStandaloneEmptyRetrievalEcho(text) {
+  if (typeof text !== 'string' || !text) return false;
+  EMPTY_RETRIEVAL_ECHO_BLOCK_RE.lastIndex = 0;
+  if (EMPTY_RETRIEVAL_ECHO_BLOCK_RE.test(text)) {
+    EMPTY_RETRIEVAL_ECHO_BLOCK_RE.lastIndex = 0;
+    return true;
+  }
+  for (const line of text.split(/\r?\n/)) {
+    if (EMPTY_RETRIEVAL_ECHO_LINE_RE.test(line.trim())) return true;
+  }
+  return false;
+}
+
+/**
+ * 将宿主非 RAG 托盘正文切分为确定性原子结构块（供 epoch_delta_replay 跨轮去重）：
+ * - 显式起止围栏块：[系统通知]...[系统通知结束]、VCP元思维模块、VCP论坛模块；
+ * - 显式标题节：————[xxx]————（如最近活跃的5个帖子）、Markdown # 顶层工具入口节（如 # JEV 语义工具入口）；
+ * - 通用段落：空行分隔的其余段落（极短单行动态时钟与 [本轮截图存档] 标记为不可去重以保真）。
+ */
+function splitTrayStructuralBlocks(text) {
+  if (typeof text !== 'string' || !text.trim()) return [];
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  const blocks = [];
+
+  const isBlockStarter = (trimmed) => (
+    TRAY_FENCE_NOTICE_START_RE.test(trimmed)
+    || TRAY_FENCE_META_START_RE.test(trimmed)
+    || TRAY_FENCE_FORUM_START_RE.test(trimmed)
+    || TRAY_HEADED_SECTION_RE.test(trimmed)
+    || TRAY_MD_H1_RE.test(trimmed)
+  );
+
+  let i = 0;
+  while (i < lines.length) {
+    while (i < lines.length && !lines[i].trim()) i += 1;
+    if (i >= lines.length) break;
+
+    const trimmed = lines[i].trim();
+
+    // 1) 显式起止围栏块
+    let fenceKey = null;
+    let fenceEndRe = null;
+    if (TRAY_FENCE_NOTICE_START_RE.test(trimmed)) {
+      fenceKey = 'fence:system_notice';
+      fenceEndRe = TRAY_FENCE_NOTICE_END_RE;
+    } else if (TRAY_FENCE_META_START_RE.test(trimmed)) {
+      fenceKey = 'fence:meta_thinking';
+      fenceEndRe = TRAY_FENCE_META_END_RE;
+    } else if (TRAY_FENCE_FORUM_START_RE.test(trimmed)) {
+      fenceKey = 'fence:vcp_forum';
+      fenceEndRe = TRAY_FENCE_DASH_CLOSE_RE;
+    }
+
+    if (fenceKey && fenceEndRe) {
+      const buf = [lines[i]];
+      i += 1;
+      while (i < lines.length) {
+        buf.push(lines[i]);
+        const endTrimmed = lines[i].trim();
+        i += 1;
+        if (fenceEndRe.test(endTrimmed)) break;
+      }
+      const blockText = buf.join('\n').trim();
+      if (blockText) {
+        blocks.push({ key: fenceKey, text: blockText, dedupable: true });
+      }
+      continue;
+    }
+
+    // 2) 显式标题节：————[xxx]————
+    const headedMatch = trimmed.match(TRAY_HEADED_SECTION_RE);
+    if (headedMatch) {
+      const key = `headed:${headedMatch[1].trim()}`;
+      const buf = [lines[i]];
+      i += 1;
+      while (i < lines.length) {
+        const curTrimmed = lines[i].trim();
+        if (!curTrimmed) break;
+        if (isBlockStarter(curTrimmed)) break;
+        buf.push(lines[i]);
+        i += 1;
+      }
+      const blockText = buf.join('\n').trim();
+      if (blockText) {
+        blocks.push({ key, text: blockText, dedupable: true });
+      }
+      continue;
+    }
+
+    // 3) Markdown 顶层标题节（如 # JEV 语义工具入口（实验），允许内部包含空行）
+    const h1Match = trimmed.match(TRAY_MD_H1_RE);
+    if (h1Match) {
+      const key = `md_h1:${h1Match[1].trim()}`;
+      const buf = [lines[i]];
+      i += 1;
+      while (i < lines.length) {
+        const curTrimmed = lines[i].trim();
+        if (curTrimmed && isBlockStarter(curTrimmed)) break;
+        buf.push(lines[i]);
+        i += 1;
+      }
+      const blockText = buf.join('\n').trim();
+      if (blockText) {
+        blocks.push({ key, text: blockText, dedupable: true });
+      }
+      continue;
+    }
+
+    // 4) 通用连续非空段落（遇到空行或下一个结构块起点即断开）
+    const buf = [lines[i]];
+    i += 1;
+    while (i < lines.length) {
+      const curTrimmed = lines[i].trim();
+      if (!curTrimmed) break;
+      if (isBlockStarter(curTrimmed)) break;
+      buf.push(lines[i]);
+      i += 1;
+    }
+    const blockText = buf.join('\n').trim();
+    if (blockText) {
+      const isNonDedupAnchor = TRAY_NON_DEDUP_ANCHOR_RE.test(blockText);
+      const isShortSingleLine = !blockText.includes('\n') && blockText.length < 24;
+      const dedupable = !isNonDedupAnchor && !isShortSingleLine;
+      blocks.push({
+        key: `para:${shaShort(blockText, 12)}`,
+        text: blockText,
+        dedupable,
+      });
+    }
+  }
+
+  return blocks;
+}
+
+/**
+ * epoch_delta_replay 兜底非 RAG 托盘结构块跨轮去重：
+ * 按时间顺序扫描当前 Epoch 内已冻结回放的历史叶，记录每个结构块 key 最新一次交付的哈希；
+ * 当本轮结构块与该 key 最新历史交付 100% 一致时安全跳过；若内容变化或 A→B→A 回退则重新交付。
+ */
+function dedupeEpochTrayStructuralBlocks(currentNonRagBody, orderedHistoricalLeafTexts = []) {
+  if (typeof currentNonRagBody !== 'string' || !currentNonRagBody.trim()) {
+    return { text: '', dedupedBlocks: 0 };
+  }
+  if (!Array.isArray(orderedHistoricalLeafTexts) || orderedHistoricalLeafTexts.length === 0) {
+    return { text: currentNonRagBody.trim(), dedupedBlocks: 0 };
+  }
+
+  const latestHashByKey = new Map();
+  for (const histText of orderedHistoricalLeafTexts) {
+    if (typeof histText !== 'string' || !histText.trim()) continue;
+    for (const blk of splitTrayStructuralBlocks(histText)) {
+      if (!blk.dedupable) continue;
+      latestHashByKey.set(blk.key, shaShort(blk.text, 16));
+    }
+  }
+
+  if (latestHashByKey.size === 0) {
+    return { text: currentNonRagBody.trim(), dedupedBlocks: 0 };
+  }
+
+  const currentBlocks = splitTrayStructuralBlocks(currentNonRagBody);
+  const kept = [];
+  let dedupedBlocks = 0;
+
+  for (const blk of currentBlocks) {
+    if (blk.dedupable) {
+      const h = shaShort(blk.text, 16);
+      if (latestHashByKey.get(blk.key) === h) {
+        dedupedBlocks += 1;
+        continue;
+      }
+      latestHashByKey.set(blk.key, h);
+    }
+    kept.push(blk.text);
+  }
+
+  return {
+    text: kept.join('\n\n').trim(),
+    dedupedBlocks,
+  };
+}
+
+/**
+ * 从文本中精确移除指定的 [start, end) 区间，可选同步清理因剥离 RAG 块而残留的空壳标题行、
+ * 独立空检索回声与记忆区收尾分隔线。
  */
 function stripRangesFromText(text, ranges, options = {}) {
   if (!Array.isArray(ranges) || ranges.length === 0) return text;
@@ -357,8 +708,21 @@ function stripRangesFromText(text, ranges, options = {}) {
     out += text.slice(cursor);
   }
 
-  // 当本消息已剥离全部合法 RAG 块且无损坏占位残留时，清理孤立的空日记本标题行（如「这是[VCP开发]日记本:」）及「以上是过往记忆区」收尾分隔线
+  // 当本消息已剥离全部合法 RAG 块且无损坏占位残留时，清理独立空检索回声、孤立空日记本标题行及「以上是过往记忆区」收尾分隔线
   if (stripEmptyRagHeaders && !hasOpaqueFallback) {
+    const echoMeta = { strippedEmptyRetrievalEchoes: 0, strippedEmptyHeaders: 0 };
+    const echoCleaned = stripEmptyRetrievalEchoesFromTrayText(out, {
+      stripEmptyRagHeaders: true,
+      meta: echoMeta,
+    });
+    if (echoMeta.strippedEmptyRetrievalEchoes > 0) {
+      out = echoCleaned;
+      strippedEmptyHeaders += echoMeta.strippedEmptyHeaders;
+      if (options.meta && typeof options.meta === 'object') {
+        options.meta.strippedEmptyRetrievalEchoes = (options.meta.strippedEmptyRetrievalEchoes || 0)
+          + echoMeta.strippedEmptyRetrievalEchoes;
+      }
+    }
     const lines = out.split(/\r?\n/);
     const filtered = [];
     for (const line of lines) {
@@ -636,6 +1000,8 @@ function projectSessionSurfaceRag({
     forgottenFilteredCount: 0,
     strippedLegacyBlocks: 0,
     strippedEmptyHeaders: 0,
+    strippedEmptyRetrievalEchoes: 0,
+    dedupedTrayStructuralBlocks: 0,
     extractedNoticesCount: 0,
     opaqueFallbackBlocks: 0,
     tailLeafDelivered: false,
@@ -745,8 +1111,17 @@ function projectSessionSurfaceRag({
     }
   }
 
-  // 若既无旧片段/冻结叶可回放，本轮也无任何合法 RAG 区块被接管、无须挪移的瞬态托盘或 [系统通知]，则零改动原样返回
+  // 若既无旧片段/冻结叶可回放，本轮也无任何合法 RAG 区块被接管、无独立空检索回声、无须挪移的瞬态托盘或 [系统通知]，则零改动原样返回
   const hasExtractedNotice = (isTailEphemeral || isEpochDeltaReplay) && extractedNoticesByMsgIndex.size > 0;
+  let hasStandaloneEchoInTray = false;
+  if (stripEmptyRagHeaders) {
+    for (const trayIdx of hostTrayIndices) {
+      if (!opaqueFallbackMsgIndices.has(trayIdx) && hasStandaloneEmptyRetrievalEcho(messages[trayIdx]?.content)) {
+        hasStandaloneEchoInTray = true;
+        break;
+      }
+    }
+  }
   const hasMovableTrayInLeafMode = Boolean(
     (isTailEphemeral || isEpochDeltaReplay)
     && allowMoveEphemeralTrayTail
@@ -758,6 +1133,7 @@ function projectSessionSurfaceRag({
     stats.replayedCount === 0
     && stats.replayedLeafCount === 0
     && stats.strippedLegacyBlocks === 0
+    && !hasStandaloneEchoInTray
     && !hasExtractedNotice
     && !hasMovableTrayInLeafMode
   ) {
@@ -866,20 +1242,34 @@ function projectSessionSurfaceRag({
       if (!hostTrayIndices.has(i)) continue;
       const origMsg = messages[i];
       if (stripRangesByMsgIndex.has(i)) {
-        const stripMeta = { strippedEmptyHeaders: 0 };
+        const stripMeta = { strippedEmptyHeaders: 0, strippedEmptyRetrievalEchoes: 0 };
         const cleaned = stripRangesFromText(origMsg.content, stripRangesByMsgIndex.get(i), {
           stripEmptyRagHeaders,
           hasOpaqueFallback: opaqueFallbackMsgIndices.has(i),
           meta: stripMeta,
         });
         stats.strippedEmptyHeaders += stripMeta.strippedEmptyHeaders;
+        stats.strippedEmptyRetrievalEchoes += stripMeta.strippedEmptyRetrievalEchoes;
         skippedTrayIndices.add(i);
         if (cleaned) {
           deferredTailTrays.push({ ...origMsg, content: cleaned });
         }
       } else {
         skippedTrayIndices.add(i);
-        deferredTailTrays.push(origMsg);
+        if (stripEmptyRagHeaders && !opaqueFallbackMsgIndices.has(i) && typeof origMsg.content === 'string') {
+          const echoMeta = { strippedEmptyHeaders: 0, strippedEmptyRetrievalEchoes: 0 };
+          const cleaned = stripEmptyRetrievalEchoesFromTrayText(origMsg.content, {
+            stripEmptyRagHeaders: true,
+            meta: echoMeta,
+          });
+          stats.strippedEmptyHeaders += echoMeta.strippedEmptyHeaders;
+          stats.strippedEmptyRetrievalEchoes += echoMeta.strippedEmptyRetrievalEchoes;
+          if (cleaned) {
+            deferredTailTrays.push(cleaned === origMsg.content ? origMsg : { ...origMsg, content: cleaned });
+          }
+        } else {
+          deferredTailTrays.push(origMsg);
+        }
       }
     }
   }
@@ -889,10 +1279,28 @@ function projectSessionSurfaceRag({
   if (isEpochDeltaReplay && canMoveTrayToTail) {
     const { textTrayBodies, nonTextTrays } = collectLeafBodyParts(deferredTailTrays, extractedNoticeTexts);
     currentEpochNonTextTrays = nonTextTrays;
-    const currentNonRagBody = textTrayBodies.join('\n\n');
+    const rawNonRagBody = textTrayBodies.join('\n\n');
+
+    // 按锚点时间顺序收集当前 Epoch 内已冻结回放的历史非 RAG 托盘叶，执行兜底结构块跨轮去重
+    const orderedHistoricalLeafTexts = [];
+    for (let i = 0; i < messages.length; i++) {
+      const a = indexToAnchor.get(i);
+      const aId = a?.messageId ? String(a.messageId) : null;
+      if (aId && aId !== currentTurn.anchorId && replayedLeafByAnchor.has(aId)) {
+        orderedHistoricalLeafTexts.push(replayedLeafByAnchor.get(aId));
+      }
+    }
+    if (replayedLeafByAnchor.has(currentTurn.anchorId)) {
+      orderedHistoricalLeafTexts.push(replayedLeafByAnchor.get(currentTurn.anchorId));
+    }
+
+    const dedupeRes = dedupeEpochTrayStructuralBlocks(rawNonRagBody, orderedHistoricalLeafTexts);
+    stats.dedupedTrayStructuralBlocks += dedupeRes.dedupedBlocks;
+    const currentNonRagBody = dedupeRes.text;
+
     const hasCurrentReplay = replayedLeafByAnchor.has(currentTurn.anchorId)
       || replayedRagByAnchor.has(currentTurn.anchorId);
-    // 只有当本锚点尚未冻结过旧叶时，才将当前轮新剥离的 nonRagBody 登记为候选，避免覆盖已冻结历史叶
+    // 只有当本锚点尚未冻结过旧叶时，才将当前轮新剥离（且经结构去重后非空）的 nonRagBody 登记为候选，避免覆盖已冻结历史叶
     if (currentNonRagBody && !replayedLeafByAnchor.has(currentTurn.anchorId)) {
       candidateEntriesForStore.push({
         sourceKind: SURFACE_LEAF_SOURCE_KIND,
@@ -967,13 +1375,14 @@ function projectSessionSurfaceRag({
     }
 
     if (stripRangesByMsgIndex.has(i)) {
-      const stripMeta = { strippedEmptyHeaders: 0 };
+      const stripMeta = { strippedEmptyHeaders: 0, strippedEmptyRetrievalEchoes: 0 };
       const cleaned = stripRangesFromText(baseMsg.content, stripRangesByMsgIndex.get(i), {
         stripEmptyRagHeaders,
         hasOpaqueFallback: opaqueFallbackMsgIndices.has(i),
         meta: stripMeta,
       });
       stats.strippedEmptyHeaders += stripMeta.strippedEmptyHeaders;
+      stats.strippedEmptyRetrievalEchoes += stripMeta.strippedEmptyRetrievalEchoes;
       if (!cleaned) {
         // 整条托盘只含 RAG 且已完全迁移至确定性槽位，不留空壳消息
         if (hostTrayIndices.has(i)) {
@@ -989,9 +1398,29 @@ function projectSessionSurfaceRag({
           nextMessages.push(updatedMsg);
         }
       }
-    } else if (hostTrayIndices.has(i) && canMoveTrayToTail && !isEpochDeltaReplay) {
-      // 瞬态托盘统一移至当前轮末尾（U_n 之后），确保主干 U_1..U_n 全部落入不可变前缀
-      deferredTailTrays.push(baseMsg);
+    } else if (hostTrayIndices.has(i)) {
+      let trayMsg = baseMsg;
+      if (stripEmptyRagHeaders && !opaqueFallbackMsgIndices.has(i) && typeof baseMsg.content === 'string') {
+        const echoMeta = { strippedEmptyHeaders: 0, strippedEmptyRetrievalEchoes: 0 };
+        const cleaned = stripEmptyRetrievalEchoesFromTrayText(baseMsg.content, {
+          stripEmptyRagHeaders: true,
+          meta: echoMeta,
+        });
+        stats.strippedEmptyHeaders += echoMeta.strippedEmptyHeaders;
+        stats.strippedEmptyRetrievalEchoes += echoMeta.strippedEmptyRetrievalEchoes;
+        if (!cleaned) {
+          continue;
+        }
+        if (cleaned !== baseMsg.content) {
+          trayMsg = { ...baseMsg, content: cleaned };
+        }
+      }
+      if (canMoveTrayToTail && !isEpochDeltaReplay) {
+        // 瞬态托盘统一移至当前轮末尾（U_n 之后），确保主干 U_1..U_n 全部落入不可变前缀
+        deferredTailTrays.push(trayMsg);
+      } else {
+        nextMessages.push(trayMsg);
+      }
     } else {
       nextMessages.push(baseMsg);
     }
@@ -1053,6 +1482,10 @@ module.exports = {
   computeRagScopeKey,
   isHostTrayMessage,
   stripLeadingSystemNoticeFromContent,
+  stripTrailingScreenshotArchiveFromContent,
+  stripEmptyRetrievalEchoesFromTrayText,
+  splitTrayStructuralBlocks,
+  dedupeEpochTrayStructuralBlocks,
   mapMessagesToClientAnchors,
   parseTrustedRagBlocksInText,
   stripRangesFromText,

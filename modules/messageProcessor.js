@@ -835,6 +835,12 @@ function applyDetectorRules(text, role, context = {}) {
         }
     }
 
+    const mutateHistory = context.preserveCommittedRoles === false
+        || String(process.env.VCP_SUPER_DETECTOR_MUTATE_HISTORY || '').toLowerCase() === 'true';
+    if (!mutateHistory && (role === 'assistant' || role === 'tool' || role === 'function')) {
+        return processedText;
+    }
+
     for (const rule of superDetectors) {
         processedText = applySingleDetectorRule(processedText, rule);
     }

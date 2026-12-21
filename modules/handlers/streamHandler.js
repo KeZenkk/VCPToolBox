@@ -1406,6 +1406,19 @@ class StreamHandler {
           choices: [{ index: 0, delta: { content }, finish_reason: null }]
         })}\n\n`);
       };
+      const resolveLatestNativeToolResults = (messages, nativeMessages) => {
+        if (!Array.isArray(nativeMessages) || !nativeMessages.length) return [];
+        if (!Array.isArray(messages) || !messages.length) return nativeMessages;
+        const wantedIds = new Set(nativeMessages.map(m => m?.tool_call_id).filter(Boolean));
+        const latestById = new Map();
+        for (let i = messages.length - 1; i >= 0 && latestById.size < wantedIds.size; i--) {
+          const msg = messages[i];
+          if (msg && msg.role === 'tool' && typeof msg.tool_call_id === 'string' && wantedIds.has(msg.tool_call_id) && !latestById.has(msg.tool_call_id)) {
+            latestById.set(msg.tool_call_id, msg);
+          }
+        }
+        return nativeMessages.map(m => latestById.get(m.tool_call_id) || m);
+      };
       const emitNativeToolResults = (nativeMessages) => {
         if (!(this.context.explicitlyHostedNativeFc || process.env.VCP_FC_FORWARD_TO_CLIENT === 'true')) return;
         if (!Array.isArray(nativeMessages) || !nativeMessages.length) return;
@@ -1463,10 +1476,10 @@ class StreamHandler {
       // 处理纯 Archery 的错误、用户审核留言或同轮混杂的文本协议错误；成功留言不改变工具成功状态。
       if (normalCalls.length === 0 && (archeryErrorContents.length > 0 || textProtocolErrorGroups.length > 0)) {
         const combinedArcheryGroups = [...archeryGroups, ...textProtocolErrorGroups];
+        let archeryNativeMsgs = null;
         if (nativeTurn) {
-          const nativeMsgs = buildNativeToolMessages(nativeTurn.calls, archeryGroups);
-          appendReceipts(nativeMsgs, archeryGroups);
-          emitNativeToolResults(nativeMsgs);
+          archeryNativeMsgs = buildNativeToolMessages(nativeTurn.calls, archeryGroups);
+          appendReceipts(archeryNativeMsgs, archeryGroups);
         }
         else appendReceipts([await buildToolPayloadMessage(combinedArcheryGroups)], combinedArcheryGroups);
 
@@ -1508,13 +1521,9 @@ class StreamHandler {
               visibleToolResults.push(`\n[本轮工具调用摘要:]\n${archeryStatusSummaryItems.join('；')}。\n[本轮工具调用摘要结束]\n`);
             }
             emitToolBatch();
-            res.write(`data: ${JSON.stringify({
-              id: `chatcmpl-VCP-separator-${Date.now()}`,
-              object: 'chat.completion.chunk',
-              created: Math.floor(Date.now() / 1000),
-              model: originalBody.model,
-              choices: [{ index: 0, delta: { content: '\n' }, finish_reason: null }],
-            })}\n\n`);
+            if (archeryNativeMsgs) {
+              emitNativeToolResults(resolveLatestNativeToolResults(currentMessagesForLoop, archeryNativeMsgs));
+            }
           } catch (e) { }
         }
 
@@ -1691,10 +1700,10 @@ class StreamHandler {
         ...archeryGroups,
         ...textProtocolErrorGroups
       ];
+      let normalNativeMsgs = null;
       if (nativeTurn) {
-        const nativeMsgs = buildNativeToolMessages(nativeTurn.calls, modelResultGroups);
-        appendReceipts(nativeMsgs, modelResultGroups);
-        emitNativeToolResults(nativeMsgs);
+        normalNativeMsgs = buildNativeToolMessages(nativeTurn.calls, modelResultGroups);
+        appendReceipts(normalNativeMsgs, modelResultGroups);
       }
       else appendReceipts([await buildToolPayloadMessage(modelResultGroups, maybeTranslateToolPayloadMedia)], modelResultGroups);
 
@@ -1730,13 +1739,9 @@ class StreamHandler {
         }
       }
 
-      if (!res.writableEnded && !res.destroyed) {
+      if (normalNativeMsgs && !res.writableEnded && !res.destroyed) {
         try {
-          res.write(`data: ${JSON.stringify({
-            id: `chatcmpl-VCP-separator-${Date.now()}`,
-            object: 'chat.completion.chunk',
-            choices: [{ index: 0, delta: { content: '\n' }, finish_reason: null }],
-          })}\n\n`);
+          emitNativeToolResults(resolveLatestNativeToolResults(currentMessagesForLoop, normalNativeMsgs));
         } catch (e) { }
       }
 

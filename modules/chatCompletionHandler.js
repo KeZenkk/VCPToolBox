@@ -1473,6 +1473,8 @@ class ChatCompletionHandler {
         cachedEmojiLists: this.config.cachedEmojiLists,
         detectors: this.config.detectors,
         superDetectors: this.config.superDetectors,
+        // 已提交的 assistant / tool / function 历史默认免受 SuperDetector 改写，保护严格前缀缓存树
+        preserveCommittedRoles: String(process.env.VCP_SUPER_DETECTOR_MUTATE_HISTORY || '').toLowerCase() !== 'true',
         DEBUG_MODE,
         signal: abortController.signal,
         messages: tavernProcessedMessages, // 将近期消息列表传递下去，用于支持上下文动态折叠 (Contextual Folding)
