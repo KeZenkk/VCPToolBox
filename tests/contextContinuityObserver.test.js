@@ -346,7 +346,7 @@ test('T01: off and observe produce byte-identical upstream requests, headers, re
   assert.ok(offResult.captured.length >= 2, `expected >= 2 hops, got ${offResult.captured.length}`);
   assert.deepEqual(obsResult.captured, offResult.captured, 'upstream bodies and headers must be byte-identical');
   const normalizeWallClock = (s) => s
-    .replace(/chatcmpl-(?:vcp-batch|VCP-separator|VCP-final-stop)-\d+/g, (m) => m.replace(/-\d+$/, '-<TS>'))
+    .replace(/chatcmpl-(?:vcp-batch|vcp-tool-results|VCP-separator|VCP-final-stop)-\d+/g, (m) => m.replace(/-\d+$/, '-<TS>'))
     .replace(/"created":\d+/g, '"created":<CREATED>')
     .replace(/VCP_TOOL_BATCH_(START|END):\d{4}-\d{2}-\d{2}T[\d:.+-]+/g, 'VCP_TOOL_BATCH_$1:<ISO>');
   assert.equal(normalizeWallClock(obsResult.output), normalizeWallClock(offResult.output), 'client SSE frames must be identical');

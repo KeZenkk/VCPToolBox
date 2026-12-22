@@ -173,6 +173,7 @@ class StreamHandler {
       }
     };
 
+    const intraTurnGuard = require('../vcpLoop/intraTurnGuard').createIntraTurnGuard();
     const projectOutbound = this.context.projectOutbound || projectToolBatchForUpstream;
     const loopSeedMessages = Array.isArray(this.context.initialLoopMessages)
       ? this.context.initialLoopMessages
@@ -480,6 +481,16 @@ class StreamHandler {
             }
           }
           if (!Array.isArray(transformed?.choices) || !sawNativeToolCall) {
+              // Hosted SSE has one terminal owner: the loop, not an individual upstream hop.
+            // Keep final delta, usage and reasoning closure; do not touch native FC or length/error frames.
+            const choice = transformed?.choices?.[0];
+            if ((this.context.ownsNativeVcpTools || this.context.explicitlyHostedNativeFc) &&
+                choice?.finish_reason === 'stop' && transformed.choices.length === 1 && !transformed.error && !choice.error && !invalidPayload) {
+              const visible = { ...choice, finish_reason: null };
+              delete visible.native_finish_reason;
+              res.write(`data: ${JSON.stringify({ ...transformed, choices: [visible] })}\n`);
+              return;
+            }
             res.write(`data: ${JSON.stringify(transformed)}\n`);
             return;
           }
@@ -920,10 +931,15 @@ class StreamHandler {
         }
         return body;
       };
-      const build = (planCtx = {}) => planLoopBody(
-        applyTavernOutbound(projectOutbound({ ...originalBody, messages: currentMessagesForLoop, stream: true }, receipts)),
-        { receipts, ...planCtx }
-      );
+      const build = (planCtx = {}) => {
+        const body = projectOutbound({ ...originalBody, messages: currentMessagesForLoop, stream: true }, receipts);
+        const visible = intraTurnGuard.projectVisible(body);
+        if (visible !== body) visible.messages.forEach((msg, i) => {
+          const prev = body.messages[i];
+          if (msg !== prev && receipts.has(prev)) receipts.set(msg, receipts.get(prev));
+        });
+        return planLoopBody(applyTavernOutbound(visible), { receipts, ...planCtx });
+      };
       let body = build();
       if (!budgetGuard?.active) {
         sentBody = body;
@@ -1453,6 +1469,20 @@ class StreamHandler {
         }
         return nativeMessages.map(m => latestById.get(m.tool_call_id) || m);
       };
+      // Archive only changed text payloads for the desktop. Never attach the archive to an upstream message.
+      const archivedResults = new Map();
+      const guardForLoop = (groups, calls) => {
+        const guarded = intraTurnGuard.guardGroups(groups, { calls, hop: recursionDepth + 1 });
+        if (nativeTurn && guarded !== groups) {
+          const changed = groups.filter((g, i) => g !== guarded[i] && g.callId);
+          if (changed.length) {
+            const ids = new Set(changed.map(g => g.callId));
+            const originals = buildNativeToolMessages(nativeTurn.calls.filter(c => ids.has(c.id)), groups);
+            for (const msg of originals) archivedResults.set(msg.tool_call_id, msg.content);
+          }
+        }
+        return guarded;
+      };
       const emitNativeToolResults = (nativeMessages) => {
         if (!(this.context.explicitlyHostedNativeFc || process.env.VCP_FC_FORWARD_TO_CLIENT === 'true')) return;
         if (!Array.isArray(nativeMessages) || !nativeMessages.length) return;
@@ -1466,6 +1496,8 @@ class StreamHandler {
             vcp_tool_results: nativeMessages.map(m => ({
               tool_call_id: m.tool_call_id,
               content: m.content,
+              ...(this.context.explicitlyHostedNativeFc && archivedResults.has(m.tool_call_id)
+                ? { archive_content: archivedResults.get(m.tool_call_id) } : {}),
             })),
           }, finish_reason: null }]
         })}\n\n`);
@@ -1556,6 +1588,7 @@ class StreamHandler {
             effectiveArcheryGroups = [...archeryGroups, ...extraSilent];
           }
         }
+        effectiveArcheryGroups = guardForLoop(effectiveArcheryGroups, archeryCalls);
         const combinedArcheryGroups = [...effectiveArcheryGroups, ...textProtocolErrorGroups];
         let archeryNativeMsgs = null;
         if (nativeTurn) {
@@ -1793,7 +1826,7 @@ class StreamHandler {
         });
       }
 
-      const modelResultGroups = [
+      const rawModelResultGroups = [
         ...toolResults.map((result, index) => ({
           name: normalCalls[index]?.name,
           callId: normalCalls[index]?.[NATIVE_CALL_ID],
@@ -1802,6 +1835,7 @@ class StreamHandler {
         ...archeryGroups,
         ...textProtocolErrorGroups
       ];
+      const modelResultGroups = guardForLoop(rawModelResultGroups, normalCalls.concat(archeryCalls));
       let normalNativeMsgs = null;
       if (nativeTurn) {
         normalNativeMsgs = buildNativeToolMessages(nativeTurn.calls, modelResultGroups);

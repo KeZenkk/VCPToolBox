@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 const toolCallRecordStore = require('../../modules/toolCallRecordStore');
+const loopPageStore = require('../../modules/vcpLoop/loopPageStore');
 const {
   formatQueryReport,
   formatDetailReport,
@@ -88,9 +89,37 @@ async function main() {
 
   try {
     const args = parseInput(chunks.join(''));
+    const rawId = pickRawId(args);
+    if (Object.hasOwn(args, 'pages')) {
+      if (rawId !== undefined) throw new Error('Use pages or id, not both');
+      const report = loopPageStore.queryPageBatch(args.pages, args);
+      console.log(JSON.stringify({ status: 'success', result: {
+        content: [{ type: 'text', text: JSON.stringify(report) }], mode: args.view, complete: report.complete
+      }}));
+      return;
+    }
+    const singlePageId = typeof rawId === 'string' && loopPageStore.isValidPageId(rawId)
+      ? loopPageStore.normalizePageId(rawId)
+      : (Array.isArray(rawId) && rawId.length === 1 && loopPageStore.isValidPageId(rawId[0])
+        ? loopPageStore.normalizePageId(rawId[0])
+        : null);
+
+    if (singlePageId) {
+      const pageRes = loopPageStore.queryPage(singlePageId, args);
+      console.log(JSON.stringify({
+        status: 'success',
+        result: {
+          content: [{ type: 'text', text: pageRes.text }],
+          pageId: singlePageId,
+          mode: pageRes.mode || null,
+          found: Boolean(pageRes.found)
+        }
+      }));
+      return;
+    }
+
     runStoreOperationQuietly(() => toolCallRecordStore.initialize());
 
-    const rawId = pickRawId(args);
     const idList = toolCallRecordStore.normalizeIdList(rawId);
     const wantsDetail = args.mode === 'detail' || args.detail === true || String(args.detail || '').toLowerCase() === 'true';
 
