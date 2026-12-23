@@ -142,6 +142,8 @@ function sanitizeTelemetryRecord(input = {}, nowMs = Date.now()) {
         ['foldKind', 32],
         ['spanId', 40],
         ['targetHash', 24],
+        ['probeModel', 96],
+        ['probeReason', 64],
     ];
     for (const [key, maxLen] of stringFields) {
         if (src[key] !== undefined && src[key] !== null && String(src[key]).trim() !== '') {
@@ -195,6 +197,8 @@ function sanitizeTelemetryRecord(input = {}, nowMs = Date.now()) {
         'spanLevel',
         'turnsSinceFold',
         'penaltyTokens',
+        'expectedRetainedTokens',
+        'slashCount',
     ];
     for (const key of intFields) {
         const val = finiteNumberOrNull(src[key], 0);
@@ -208,6 +212,7 @@ function sanitizeTelemetryRecord(input = {}, nowMs = Date.now()) {
         'cacheHitRate',
         'cacheHitRateBefore',
         'cacheHitRateAfter',
+        'retainedRatio',
     ];
     for (const key of floatFields) {
         const val = finiteNumberOrNull(src[key], 4);
@@ -224,6 +229,7 @@ function sanitizeTelemetryRecord(input = {}, nowMs = Date.now()) {
         'hasNativeFc',
         'duringSidecarGap',
         'rangeOverlap',
+        'newlyBlacklisted',
     ];
     for (const key of boolFields) {
         if (typeof src[key] === 'boolean') record[key] = src[key];

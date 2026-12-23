@@ -18,6 +18,7 @@ const https = require('https');
 const finalContextStore = require('./finalContextStore.js');
 const { withStreamUsage } = require('./streamUsageOption.js');
 const { normalizeChatOptions } = require('./geminiContextImages.js');
+const { applyTavernPhase, applyTavernParamOverrides, applyTavernToolGate } = require('./handlers/tavernLoopHook.js');
 const backendCompaction = require('./backendCompaction/index.js');
 const contextContinuity = require('./contextContinuity');
 
@@ -1398,7 +1399,29 @@ class ChatCompletionHandler {
       let tavernProcessedMessages = originalBody.messages;
       if (pluginManager.messagePreprocessors.has('VCPTavern')) {
         activeContinuityStage?.stage('VCPTavern', 0, 'in', originalBody.messages);
-        tavernProcessedMessages = await pluginManager.processMessages('VCPTavern', originalBody.messages, { ...requestPreprocessorConfig, registerTavernRole: tavernRoles.register });
+        tavernProcessedMessages = await applyTavernPhase({
+          pluginManager,
+          phase: 'turn_start',
+          messages: originalBody.messages,
+          requestPreprocessorConfig: { ...requestPreprocessorConfig, registerTavernRole: tavernRoles.register },
+          requestId: id,
+          model: originalBody.model,
+          requestedModel: requestedModelName,
+          source: initialRequestSource,
+          isFlowlock: explicitFlowlockSignal,
+          getBudget: () => {
+            const effectiveTurnLimit = contextBudget.effectiveLimit(contextTokenLimit) || 0;
+            return effectiveTurnLimit > 0 && typeof inboundBudgetEstimate === 'number'
+              ? {
+                  estimated: inboundBudgetEstimate,
+                  limit: effectiveTurnLimit,
+                  slimmedCount: 0,
+                  pruned: false,
+                }
+              : null;
+          },
+          loggerPrefix: '[Server TurnStart]',
+        });
         activeContinuityStage?.stage('VCPTavern', 0, 'out', tavernProcessedMessages);
       } else {
         activeContinuityStage?.stage('VCPTavern', 0, 'skip', null);
@@ -1535,6 +1558,41 @@ class ChatCompletionHandler {
       }
       if (DEBUG_MODE) await writeDebugLog('LogAfterVariableProcessing', processedMessages);
 
+      // --- VCPTavern 第二段显式消化：消化 {{Agent*}} / {{Var*}} / {{Tar*}} 展开后浮现在顶层 system 的占位符 ---
+      // 无新增 VCPTavern:: 子串时 hasExplicitTrigger 第一行 O(1) 原引用短路跳过，绝无二次空走
+      if (pluginManager.messagePreprocessors.has('VCPTavern')) {
+        activeContinuityStage?.stage('VCPTavern', 1, 'in', processedMessages);
+        const beforePostVarTavern = processedMessages;
+        const afterPostVarTavern = await applyTavernPhase({
+          pluginManager,
+          phase: 'turn_start',
+          messages: processedMessages,
+          requestPreprocessorConfig,
+          requestId: id,
+          agentName: processingContext.expandedAgentName || undefined,
+          model: originalBody.model,
+          requestedModel: requestedModelName,
+          source: initialRequestSource,
+          isFlowlock: explicitFlowlockSignal,
+          getBudget: () => {
+            const effectiveTurnLimit = contextBudget.effectiveLimit(contextTokenLimit) || 0;
+            return effectiveTurnLimit > 0 && typeof inboundBudgetEstimate === 'number'
+              ? {
+                  estimated: inboundBudgetEstimate,
+                  limit: effectiveTurnLimit,
+                  slimmedCount: 0,
+                  pruned: false,
+                }
+              : null;
+          },
+          loggerPrefix: '[Server PostVarTurnStart]',
+        });
+        if (afterPostVarTavern !== beforePostVarTavern) {
+          processedMessages = copyArrayMetadata(beforePostVarTavern, afterPostVarTavern);
+        }
+        activeContinuityStage?.stage('VCPTavern', 1, 'out', processedMessages);
+      }
+
       if (shouldProcessMedia && shouldProcessMediaPlus) {
         for (const msg of processedMessages) {
           if (msg.role === 'user' && Array.isArray(msg.content)) {
@@ -1612,6 +1670,26 @@ class ChatCompletionHandler {
           activeContinuityStage?.stage(name, stageOrdinal, 'error', processedMessages);
           console.error(`[Server] Error in preprocessor ${name}:`, pluginError);
         }
+      }
+      if (pluginManager.messagePreprocessors.has('VCPTavern')) {
+        activeContinuityStage?.stage('VCPTavern', 2, 'in', processedMessages);
+        const beforePostPrep = processedMessages;
+        const postPrepMessages = await applyTavernPhase({
+          pluginManager,
+          phase: 'post_preprocess',
+          messages: processedMessages,
+          requestPreprocessorConfig,
+          requestId: id,
+          agentName: processingContext.expandedAgentName || undefined,
+          model: originalBody.model,
+          requestedModel: requestedModelName,
+          source: initialRequestSource,
+          loggerPrefix: '[Server PostPreprocess]',
+        });
+        if (postPrepMessages !== beforePostPrep) {
+          processedMessages = copyArrayMetadata(beforePostPrep, postPrepMessages);
+        }
+        activeContinuityStage?.stage('VCPTavern', 2, 'out', processedMessages);
       }
       if (DEBUG_MODE) await writeDebugLog('LogAfterPreprocessors', processedMessages);
 
@@ -1761,6 +1839,35 @@ class ChatCompletionHandler {
         }
       }
 
+      if (pluginManager.messagePreprocessors.has('VCPTavern')) {
+        const beforeUpstreamMessages = processedMessages;
+        const upstreamTavernMessages = await applyTavernPhase({
+          pluginManager,
+          phase: 'before_upstream',
+          messages: processedMessages,
+          requestPreprocessorConfig,
+          requestId: id,
+          agentName: processingContext.expandedAgentName || undefined,
+          model: originalBody.model,
+          requestedModel: requestedModelName,
+          source: initialRequestSource,
+          isFlowlock: explicitFlowlockSignal,
+          getBudget: () => ({
+            estimated: Array.isArray(processedMessages)
+              ? budgetGuard.estimate({ ...originalBody, messages: processedMessages })
+              : 0,
+            limit: budgetGuard.limit || 0,
+            slimmedCount: tavernSlimmedCount,
+            pruned: tavernPruned,
+            compacted: tavernCompacted,
+          }),
+          loggerPrefix: '[Server BeforeUpstream]',
+        });
+        if (upstreamTavernMessages !== beforeUpstreamMessages) {
+          processedMessages = copyArrayMetadata(beforeUpstreamMessages, upstreamTavernMessages);
+        }
+      }
+
       // ToolLoop 从这份上下文起步；显示名仅在模型出站投影中剥离。
       originalBody.messages = processedMessages;
       // 断点压缩：上一句压缩过、历史对得上时，换成上次实际发出的那份（含存档），再接上这一句。
@@ -1791,7 +1898,14 @@ class ChatCompletionHandler {
       const willStreamResponse = isOriginalRequestStreaming;
       const nativeTools = resolveNativeVcpTools(originalBody, vcpchatExtensions, vcpToolUseForbidden);
       originalBody = nativeTools.body;
-      const applyTavernOutbound = (body) => body;
+      const applyTavernOutbound = (body) => {
+        let nextBody = applyTavernParamOverrides(body, requestPreprocessorConfig);
+        if (Array.isArray(nextBody?.tools)) {
+          const gated = applyTavernToolGate(nextBody.tools, requestPreprocessorConfig);
+          if (gated !== nextBody.tools) nextBody = { ...nextBody, tools: gated };
+        }
+        return nextBody;
+      };
       const loopAppendEnabled = Boolean(
         continuityTrace?.enabled
         && continuityTrace?.config?.features?.loopAppend === true
@@ -1940,6 +2054,9 @@ class ChatCompletionHandler {
               }
               let candidateEntries = [];
               let surfaceProj = null;
+              let surfaceAdopted = false;
+              let surfacePlanDisposition = 'none';
+              let surfacePlanReasons = [];
               if (typeof continuityEngine.projectSessionSurfaceRag === 'function') {
                 // 在未剥离 VCP_TOOL_BATCH 的 initialLoopMessages 上执行投影，再经同一出站管线构造 candidateBody：
                 // 1) 与客户端 anchors.contentHash 口径 100% 对齐；
@@ -1955,9 +2072,6 @@ class ChatCompletionHandler {
                   ragMode: cceProtocolState.ragMode || null,
                   allowMoveEphemeralTrayTail: true,
                 });
-                if (surfaceProj && Array.isArray(surfaceProj.candidateEntries)) {
-                  candidateEntries = surfaceProj.candidateEntries;
-                }
                 if (surfaceProj?.applied && Array.isArray(surfaceProj.messages)) {
                   const candidateBody = applyTavernOutbound(
                     projectOutbound({ ...originalBody, messages: surfaceProj.messages, stream: willStreamResponse })
@@ -1975,14 +2089,31 @@ class ChatCompletionHandler {
                     blockBytes: engCfg?.diagnostics?.blockBytes,
                     maxScanBytesPerHop: engCfg?.diagnostics?.maxScanBytesPerHop,
                   });
+                  surfacePlanDisposition = checkedPlan?.disposition || 'unknown';
+                  surfacePlanReasons = Array.isArray(checkedPlan?.reasons) ? checkedPlan.reasons : [];
+                  continuityTrace.recordPlan?.(checkedPlan);
                   if (checkedPlan && checkedPlan.body === candidateBody) {
                     finalUpstreamBody = candidateBody;
                     initialLoopMessages = surfaceProj.messages;
+                    surfaceAdopted = true;
+                    if (Array.isArray(surfaceProj.candidateEntries)) {
+                      candidateEntries = surfaceProj.candidateEntries;
+                    }
+                  } else {
+                    console.warn(
+                      `[CCE v2] sessionSurface 候选投影被出站规划器拒绝，已回退原请求体 `
+                      + `(mode=${surfaceProj?.mode || 'in_place_replay'} disposition=${surfacePlanDisposition} `
+                      + `reasons=${surfacePlanReasons.join(',') || 'none'})`
+                    );
                   }
+                } else if (surfaceProj && Array.isArray(surfaceProj.candidateEntries)) {
+                  candidateEntries = surfaceProj.candidateEntries;
                 }
               }
+              const surfaceProjected = Boolean(surfaceProj?.applied);
+              const surfaceRejected = surfaceProjected && !surfaceAdopted;
               const isTailEphemeralSurface = surfaceProj?.mode === 'tail_ephemeral';
-              if (!isTailEphemeralSurface || candidateEntries.length > 0) {
+              if (!surfaceRejected && (!isTailEphemeralSurface || candidateEntries.length > 0)) {
                 const cand = fragStore.prepareCandidate({
                   sessionScope: cceSessionScope,
                   trackScope: cceTrackScope,
@@ -2010,11 +2141,17 @@ class ChatCompletionHandler {
                 }
               }
               console.log(
-                `[CCE v2] sessionSurface mode=${surfaceProj?.mode || 'in_place_replay'} applied=${Boolean(surfaceProj?.applied)} reason=${surfaceProj?.reason || 'none'} `
-                + `replayed=${surfaceProj?.stats?.replayedCount || 0} leafReplayed=${surfaceProj?.stats?.replayedLeafCount || 0} new=${surfaceProj?.stats?.deliveredNewCount || 0} `
-                + `updated=${surfaceProj?.stats?.updatedCount || 0} deduped=${surfaceProj?.stats?.dedupedCount || 0} `
-                + `notice=${surfaceProj?.stats?.extractedNoticesCount || 0} strippedHeaders=${surfaceProj?.stats?.strippedEmptyHeaders || 0} `
-                + `tailLeaf=${Boolean(surfaceProj?.stats?.tailLeafDelivered)} candidate=${Boolean(ccePendingCandidateRef)}`
+                `[CCE v2] sessionSurface mode=${surfaceProj?.mode || 'in_place_replay'} projected=${surfaceProjected} adopted=${surfaceAdopted} applied=${surfaceAdopted} `
+                + `reason=${surfaceRejected ? (surfacePlanReasons[0] || 'plan_rejected') : (surfaceProj?.reason || 'none')} `
+                + `planReasons=${surfacePlanReasons.join(',') || 'none'} `
+                + `replayed=${surfaceAdopted ? (surfaceProj?.stats?.replayedCount || 0) : 0} `
+                + `leafReplayed=${surfaceAdopted ? (surfaceProj?.stats?.replayedLeafCount || 0) : 0} `
+                + `new=${surfaceAdopted ? (surfaceProj?.stats?.deliveredNewCount || 0) : 0} `
+                + `updated=${surfaceAdopted ? (surfaceProj?.stats?.updatedCount || 0) : 0} `
+                + `deduped=${surfaceAdopted ? (surfaceProj?.stats?.dedupedCount || 0) : 0} `
+                + `notice=${surfaceAdopted ? (surfaceProj?.stats?.extractedNoticesCount || 0) : 0} `
+                + `strippedHeaders=${surfaceAdopted ? (surfaceProj?.stats?.strippedEmptyHeaders || 0) : 0} `
+                + `tailLeaf=${Boolean(surfaceAdopted && surfaceProj?.stats?.tailLeafDelivered)} candidate=${Boolean(ccePendingCandidateRef)}`
               );
             }
           }
@@ -2223,6 +2360,37 @@ class ChatCompletionHandler {
           const rawVal = Array.isArray(rawHeader) ? rawHeader[0] : rawHeader;
           if (!rawVal) return null;
           try { return decodeURIComponent(String(rawVal).trim()) || null; } catch { return String(rawVal).trim() || null; }
+        })(),
+        vcpContext: (() => {
+          const rc = vcpchatExtensions?.requestContext && typeof vcpchatExtensions.requestContext === 'object'
+            ? vcpchatExtensions.requestContext
+            : null;
+          const rawDelId = req.headers?.['x-vcp-delegation-id'];
+          const delId = isAgentDelegation(req) && typeof rawDelId === 'string' ? rawDelId.trim() : '';
+          const sessionId = delId
+            || rc?.sessionId
+            || req.body?.sessionId
+            || req.body?.conversationId
+            || rc?.conversationId
+            || rc?.topicId
+            || rc?.chatId
+            || '';
+          const topicId = delId ? delId : (rc?.topicId || rc?.currentTopicId || '');
+          const agentId = rc?.agentId || '';
+          const agentName = rc?.agentName || '';
+          const ownerId = rc?.ownerId || '';
+          const ownerName = rc?.ownerName || '';
+          const ownerType = rc?.ownerType || '';
+          const out = {
+            ...(agentId ? { agentId } : {}),
+            ...(agentName ? { agentName } : {}),
+            ...(ownerId ? { ownerId } : {}),
+            ...(ownerName ? { ownerName } : {}),
+            ...(ownerType ? { ownerType } : {}),
+            ...(topicId ? { topicId, currentTopicId: topicId } : {}),
+            ...(sessionId ? { sessionId } : {}),
+          };
+          return Object.keys(out).length > 0 ? out : null;
         })(),
         forceShowVCP,
         _refreshRagBlocksIfNeeded,

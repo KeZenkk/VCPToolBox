@@ -26,6 +26,7 @@ const {
 } = require('./config.js');
 const { promptTokensFromUsage } = require('../contextBudget.js');
 const { createTelemetryLogger } = require('./telemetry.js');
+const { createAdaptiveCacheProbeStore } = require('./adaptiveCacheProbe.js');
 const {
     createMissTracker,
     extractFoldTrackablesFromUnits,
@@ -187,7 +188,7 @@ function sumUnitTokens(units) {
  * means re-prefilling the invalidated suffix costs more than the discounted cache
  * savings over the next expectedRemainingHops.
  */
-function shouldDeferForKvCache({ units, spanEnd, spanTokens, totalTokens, calibrationRatio = 1, budget, activeUsageInfo, cfg }) {
+function shouldDeferForKvCache({ units, spanEnd, spanTokens, totalTokens, calibrationRatio = 1, budget, activeUsageInfo, cfg, fullPrefixInvalidation = false }) {
     const gate = cfg?.cacheGate;
     if (!gate || gate.enabled === false) return false;
     if (!activeUsageInfo || !Number.isFinite(activeUsageInfo.promptTokens) || activeUsageInfo.promptTokens <= 0) {
@@ -203,7 +204,7 @@ function shouldDeferForKvCache({ units, spanEnd, spanTokens, totalTokens, calibr
     const cardTokensEst = 600;
     const savedTokensEst = Math.max(0, Math.round((spanTokens - cardTokensEst) * cal));
     if (savedTokensEst <= 0) return true;
-    const fullPrefixRewrite = gate.fullPrefixInvalidationOnRewrite === true;
+    const fullPrefixRewrite = fullPrefixInvalidation === true || gate.fullPrefixInvalidationOnRewrite === true;
     const rawTotalTokens = sumUnitTokens(units);
     const invalidatedRawTokens = fullPrefixRewrite
         ? Math.max(0, rawTotalTokens - spanTokens) + cardTokensEst
@@ -701,6 +702,7 @@ function evaluateObserveDecisions({
 function createBackendCompactionEngine(engineOptions = {}) {
     const storeCache = new Map();
     const telemetryCache = new Map();
+    const probeStoreCache = new Map();
     const requestContexts = new Map();
     const detachedPrefetches = new Map();
     const pendingSidecars = new Map();
@@ -717,6 +719,26 @@ function createBackendCompactionEngine(engineOptions = {}) {
     const noGainMemory = engineOptions.noGainMemory || new NoGainMemory({ ttlMs: 600000 });
     const missTracker = engineOptions.missTracker || createMissTracker();
     const warnThrottleMap = new Map();
+
+    function getAdaptiveCacheProbe(cfg) {
+        if (engineOptions.adaptiveCacheProbe) return engineOptions.adaptiveCacheProbe;
+        const archiveDir = cfg?.archiveDir || '';
+        const telemetryDir = cfg?.telemetry?.dir || '';
+        const ttlMs = cfg?.cacheGate?.adaptiveBlacklistTtlMs;
+        const key = `${archiveDir}|${telemetryDir}`;
+        let probe = probeStoreCache.get(key);
+        if (!probe) {
+            probe = createAdaptiveCacheProbeStore({
+                archiveDir,
+                telemetryDir,
+                ttlMs,
+                bootstrapFromTelemetry: engineOptions.bootstrapAdaptiveCacheProbe !== false,
+                now: engineOptions.now,
+            });
+            probeStoreCache.set(key, probe);
+        }
+        return probe;
+    }
 
     function getTelemetryLogger(cfg) {
         if (engineOptions.telemetryLogger) return engineOptions.telemetryLogger;
@@ -1032,6 +1054,20 @@ function createBackendCompactionEngine(engineOptions = {}) {
             ctx.pendingSettlement = null;
 
             const cfg = ctx.lastConfig;
+            let probeResult = null;
+            if (cfg && cfg.mode !== 'off' && cfg.cacheGate?.enabled !== false && cfg.cacheGate?.adaptivePrefixProbe !== false) {
+                try {
+                    probeResult = getAdaptiveCacheProbe(cfg).observeSettlement({
+                        model: ctx.model,
+                        actualModel,
+                        settlement,
+                        cfg,
+                        nowMs,
+                    });
+                } catch {
+                    probeResult = null;
+                }
+            }
             if (cfg && cfg.mode !== 'off' && cfg.telemetry?.enabled) {
                 const telemetry = getTelemetryLogger(cfg);
                 telemetry.record({
@@ -1062,6 +1098,30 @@ function createBackendCompactionEngine(engineOptions = {}) {
                     cacheHitRateBefore,
                     cacheHitRateAfter,
                 });
+                if (probeResult?.blacklisted) {
+                    telemetry.record({
+                        event: 'adaptive_cache_probe',
+                        mode: ctx.mode,
+                        phase: pending.phase,
+                        requestId: ctx.requestId,
+                        sessionId: ctx.sessionId,
+                        scopeSalt: ctx.scopeSalt,
+                        model: ctx.model,
+                        actualModel,
+                        trigger: pending.trigger,
+                        probeModel: probeResult.keys[0] || actualModel || ctx.model || '',
+                        probeReason: probeResult.verdict?.reason || 'tail-cut-cache-slashed',
+                        beforePromptTokens,
+                        afterPromptTokens: promptTokens,
+                        beforeCachedTokens,
+                        afterCachedTokens: cachedTokens,
+                        expectedRetainedTokens: probeResult.verdict?.expectedRetained,
+                        retainedRatio: probeResult.verdict?.retainedRatio,
+                        realizedNetBenefitTokens,
+                        slashCount: probeResult.entry?.slashCount,
+                        newlyBlacklisted: probeResult.newlyBlacklisted,
+                    });
+                }
             }
         }
 
@@ -2826,9 +2886,19 @@ function createBackendCompactionEngine(engineOptions = {}) {
                     if (spanTokens < minBelly) continue;
                     // 默认标准 KV Prefix Cache（fullPrefixInvalidationOnRewrite=false）下，刚闭合的尾部换挡
                     // 仅改写末尾极短区域，前序热前缀保持字节不变，故对尾部换挡照常放行 T1 尾切。
-                    // 仅当针对特定反代/号池渠道显式开启 fullPrefixInvalidationOnRewrite=true 时，
-                    // 才取消尾部换挡豁免，令其服从全前缀 cacheGate 盈亏与 maxDeferRatio 门控。
-                    const allowFreshTailBypass = cfg?.cacheGate?.fullPrefixInvalidationOnRewrite !== true
+                    // 当显式开启 fullPrefixInvalidationOnRewrite=true，或 adaptivePrefixProbe 依据历史
+                    // compaction_settlement 实盘回执观测到该模型发生过尾切缓存腰斩而自动拉黑时，
+                    // 取消尾部换挡豁免，低水位下同步拦截 tool_loop 与 before_upstream 的小刀 Todo 尾切。
+                    const adaptiveProbeEnabled = cfg?.cacheGate?.enabled !== false && cfg?.cacheGate?.adaptivePrefixProbe !== false;
+                    const probeHit = adaptiveProbeEnabled
+                        ? getAdaptiveCacheProbe(cfg).isBlacklisted(
+                            [reqCtx?.actualModel, model],
+                            { cfg, ttlMs: cfg?.cacheGate?.adaptiveBlacklistTtlMs },
+                        )
+                        : { blacklisted: false };
+                    const effectiveFullPrefixInvalidation = cfg?.cacheGate?.fullPrefixInvalidationOnRewrite === true
+                        || probeHit.blacklisted;
+                    const allowFreshTailBypass = !effectiveFullPrefixInvalidation
                         && (spanEnd === units.length || suffixTokens <= 2000);
                     if (phase === 'tool_loop' && !allowFreshTailBypass && shouldDeferForKvCache({
                         units,
@@ -2839,8 +2909,27 @@ function createBackendCompactionEngine(engineOptions = {}) {
                         budget,
                         activeUsageInfo,
                         cfg,
+                        fullPrefixInvalidation: effectiveFullPrefixInvalidation,
                     })) {
                         continue;
+                    }
+                    if (phase === 'before_upstream'
+                        && effectiveFullPrefixInvalidation
+                        && !emergency
+                        && cfg?.cacheGate?.enabled !== false
+                        && totalTokens < Math.floor(budget.autoCompactTokens * (cfg?.cacheGate?.maxDeferRatio ?? 0.90))
+                    ) {
+                        const hasKnownColdCache = activeUsageInfo
+                            && Number.isFinite(activeUsageInfo.promptTokens)
+                            && activeUsageInfo.promptTokens > 0
+                            && (
+                                !Number.isFinite(activeUsageInfo.cachedTokens)
+                                || activeUsageInfo.cachedTokens <= 0
+                                || (activeUsageInfo.cachedTokens / activeUsageInfo.promptTokens) < (cfg?.cacheGate?.minCacheHitRatio ?? 0.60)
+                            );
+                        if (!hasKnownColdCache) {
+                            continue;
+                        }
                     }
 
                     const spanFacts = extractUnitFacts(spanUnits);
@@ -3786,6 +3875,15 @@ function createBackendCompactionEngine(engineOptions = {}) {
         awaitPendingSidecars: async () => { await Promise.allSettled([...pendingSidecars.values()]); },
         getTelemetryLogger,
         flushTelemetry,
+        getAdaptiveCacheProbe,
+        getAdaptiveCacheBlacklist: (opts = {}) => {
+            const probeCfg = opts.cfg || loadBackendCompactionConfig({
+                repoRoot: engineOptions.repoRoot,
+                configPath: engineOptions.configPath,
+                override: opts.override || engineOptions.configOverride,
+            });
+            return getAdaptiveCacheProbe(probeCfg).getSnapshot({ cfg: probeCfg, nowMs: opts.nowMs });
+        },
         getMissSummary: (sessionKey) => missTracker.getSessionSummary(sessionKey),
         missTracker,
         breaker,

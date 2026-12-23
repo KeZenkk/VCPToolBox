@@ -5,8 +5,10 @@ const finalContextStore = require('../finalContextStore.js');
 const roleDivider = require('../roleDivider.js');
 const { formatToolResultBatch, projectToolBatchForUpstream, buildToolPayloadMessage } = require('../toolResultBatch.js');
 const { NATIVE_CALL_ID, entriesOf, admitNativeCalls, rejectionNotice, buildNativeToolMessages } = require('../nativeToolLoop');
+const { guardToolResultGroups } = require('../toolResultGuard.js');
 const protocolCorrection = require('../vcpLoop/protocolCorrection');
 const { gateBusyAt } = require('../vcpLoop/breakpointCompaction');
+const { observeTavernTool, applyTavernToolLoop, hasHumanNarrationText, isTavernPhaseActive, applyTavernBeforeToolExec, applyTavernAfterResponse, applyTavernParamOverrides, applyTavernToolGate } = require('./tavernLoopHook.js');
 const backendCompaction = require('../backendCompaction/index.js');
 
 const {
@@ -343,8 +345,56 @@ class NonStreamHandler {
     const intraTurnGuard = require('../vcpLoop/intraTurnGuard').createIntraTurnGuard();
     const projectOutbound = this.context.projectOutbound || projectToolBatchForUpstream;
     // round：工具循环的轮次，给断点压缩记下这一轮实际发出的请求（存档用同一份请求体，命中缓存）。
-    const applyTavernOutbound = (body) => body;
-    const runTavernBeforeToolGuard = async (toolCall) => ({ blocked: false, toolCall });
+    const applyTavernOutbound = (body) => {
+      let nextBody = applyTavernParamOverrides(body, requestPreprocessorConfig);
+      if (Array.isArray(nextBody?.tools)) {
+        const gated = applyTavernToolGate(nextBody.tools, requestPreprocessorConfig);
+        if (gated !== nextBody.tools) nextBody = { ...nextBody, tools: gated };
+      }
+      return nextBody;
+    };
+    const runTavernBeforeToolGuard = async (toolCall, msgs) => {
+      if (!isTavernPhaseActive('before_tool_exec', requestPreprocessorConfig)) {
+        return { blocked: false, toolCall };
+      }
+      const decision = await applyTavernBeforeToolExec({
+        pluginManager,
+        messages: msgs,
+        requestPreprocessorConfig,
+        toolName: toolCall.name,
+        args: toolCall.args || {},
+        requestId: requestPreprocessorConfig?.tavernContext?.requestId || originalBody?.requestId || null,
+        model: originalBody.model,
+        recursionDepth,
+        maxRecursion,
+      });
+      if (decision?.blocked) {
+        const blockMsg = decision.message || `[VCPTavern] 工具 ${toolCall.name} 已被规则拦截（${decision.reason || 'guard_tool'}）`;
+        return {
+          blocked: true,
+          toolCall,
+          syntheticResult: {
+            success: false,
+            error: blockMsg,
+            raw: { status: 'error', blocked_by_tavern: true, reason: decision.reason || 'guard_tool', error: blockMsg },
+            content: [{ type: 'text', text: blockMsg }],
+            contentForAI: [{ type: 'text', text: blockMsg }],
+          },
+        };
+      }
+      if (decision?.rewrittenArgs && typeof decision.rewrittenArgs === 'object') {
+        const nextArgs = { ...(toolCall.args || {}), ...decision.rewrittenArgs };
+        const hasInkRewrite = Object.prototype.hasOwnProperty.call(decision.rewrittenArgs, 'ink');
+        const nextMarkHistory = hasInkRewrite
+          ? (typeof decision.rewrittenArgs.ink === 'string' && decision.rewrittenArgs.ink.trim() === 'mark_history')
+          : toolCall.markHistory;
+        return {
+          blocked: false,
+          toolCall: { ...toolCall, args: nextArgs, markHistory: nextMarkHistory },
+        };
+      }
+      return { blocked: false, toolCall };
+    };
     const activeContinuity = continuityTrace?.enabled ? continuityTrace : null;
     const settleNonStreamTurn = (readResult, overrideOutcome = null, reason = null) => {
       if (!activeContinuity || !readResult?.response) return;
@@ -516,6 +566,7 @@ class NonStreamHandler {
 
     let recursionDepth = 0;
     let archeryEmptyReplyRecovered = false;
+    let silentLoopSteps = 0;
     const maxRecursion = maxVCPLoopNonStream || 5;
     const maxCorrectionRetries = protocolCorrection.getMaxCorrectionRetries(this.context.maxProtocolCorrectionRetries);
     let correctionRetries = 0;
@@ -753,7 +804,9 @@ class NonStreamHandler {
 
       if (toolCalls.length > 0) {
         const expandedCalls = await (toolExecutor.expandCalls?.(toolCalls) ?? toolCalls);
-        if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;        anyToolProcessedInCurrentIteration = true;
+        if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;
+        silentLoopSteps = hasHumanNarrationText(currentAIContentForLoop) ? 0 : (silentLoopSteps + 1);
+        anyToolProcessedInCurrentIteration = true;
         const { normal: normalCalls, archery: archeryCalls } = ToolCallParser.separate(expandedCalls);
         const archeryReceiptGroups = [];
         const archerySilentReceiptGroups = [];
@@ -774,38 +827,58 @@ class NonStreamHandler {
           return `[静默工具 "${toolCall.name}" 已执行完成 (archery: no_reply)]`;
         };
 
-        // 执行 Archery 调用        const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
+        // 执行 Archery 调用
+        const stepToolEvents = [];
+        const archeryLogs = await Promise.all(archeryCalls.map(async (toolCall, index) => {
           try {
             const guard = await runTavernBeforeToolGuard(toolCall, currentMessagesForNonStreamLoop);
+            const effectiveToolCall = guard.blocked ? toolCall : guard.toolCall;
             const result = guard.blocked
               ? guard.syntheticResult
-              : await toolExecutor.execute(guard.toolCall, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName });
+              : await toolExecutor.execute(effectiveToolCall, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName, ...(this.context.vcpContext ? { vcpContext: this.context.vcpContext } : {}) });
             const isError = !result.success || (result.raw && this.context.isToolResultError(result.raw));
+            const observedArchery = observeTavernTool(requestPreprocessorConfig, () => ({
+              name: effectiveToolCall.name,
+              args: effectiveToolCall.args || {},
+              success: !isError,
+              error: isError ? (result.error || result.content?.[0]?.text || null) : null,
+              result,
+              archery: true,
+            }));
+            if (observedArchery) stepToolEvents.push(observedArchery);
 
             if (isError) {
-              archeryStatusSummaryItems.push(`${toolCall.name} 调用失败${result.recordId ? ` (记录ID: ${result.recordId})` : ''}`);
-              archeryReceiptGroups[index] = { name: toolCall.name, callId: toolCall[NATIVE_CALL_ID], parts: [{
+              archeryStatusSummaryItems.push(`${effectiveToolCall.name} 调用失败${result.recordId ? ` (记录ID: ${result.recordId})` : ''}`);
+              archeryReceiptGroups[index] = { name: effectiveToolCall.name, callId: effectiveToolCall[NATIVE_CALL_ID], parts: [{
                 type: 'text',
-                text: `[异步工具 "${toolCall.name}" 返回了错误，请注意]:\n${result.content[0].text}`
+                text: `[异步工具 "${effectiveToolCall.name}" 返回了错误，请注意]:\n${result.content[0].text}`
               }] };
-              const forceThisOne = !shouldShowVCP && toolCall.markHistory;
-              if ((shouldShowVCP || forceThisOne) && (isError || forceThisOne)) {
-                const vcpText = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.raw || result.error, abortController);
-                if (vcpText) visibleToolResults.push(vcpText);
-              }
             } else if (result.approvalFeedbackContent?.length) {
               // 用户明确输入的审核留言优先于 archery 静默；业务成功状态保持不变。
-              archeryReceiptGroups[index] = { name: toolCall.name, callId: toolCall[NATIVE_CALL_ID], parts: result.approvalFeedbackContent };
+              archeryReceiptGroups[index] = { name: effectiveToolCall.name, callId: effectiveToolCall[NATIVE_CALL_ID], parts: result.approvalFeedbackContent };
             } else {
               archerySilentReceiptGroups[index] = {
-                name: toolCall.name,
-                callId: toolCall[NATIVE_CALL_ID],
-                parts: [{ type: 'text', text: formatSilentArcherySummary(toolCall, result) }],
+                name: effectiveToolCall.name,
+                callId: effectiveToolCall[NATIVE_CALL_ID],
+                parts: [{ type: 'text', text: formatSilentArcherySummary(effectiveToolCall, result) }],
               };
             }
-            return { tool: toolCall, result: result.content };
+            const forceThisOne = !shouldShowVCP && effectiveToolCall.markHistory;
+            if ((shouldShowVCP || forceThisOne) && (isError || forceThisOne)) {
+              const vcpText = vcpInfoHandler.streamVcpInfo(null, originalBody.model, effectiveToolCall.name, result.success ? 'success' : 'error', result.raw || result.error, abortController);
+              if (vcpText) visibleToolResults.push(vcpText);
+            }
+            return { tool: effectiveToolCall, result: result.content };
           } catch (e) {
             console.error(`[NonStream Archery Error] ${toolCall.name}:`, e);
+            const observedErr = observeTavernTool(requestPreprocessorConfig, () => ({
+              name: toolCall.name,
+              args: toolCall.args || {},
+              success: false,
+              error: String(e.message),
+              archery: true,
+            }));
+            if (observedErr) stepToolEvents.push(observedErr);
             return { tool: toolCall, result: [{ type: 'text', text: String(e.message) }] };
           }
         }));
@@ -869,9 +942,22 @@ class NonStreamHandler {
           currentMessagesForNonStreamLoop.push(...assistantMessages);
 
           effectiveArcheryGroups = intraTurnGuard.guardGroups(effectiveArcheryGroups, { calls: archeryCalls, hop: recursionDepth + 1 });
-        const combinedArcheryGroups = [...effectiveArcheryGroups, ...textProtocolErrorGroups];
-          if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, effectiveArcheryGroups));
-          else currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(combinedArcheryGroups));
+          const combinedArcheryGroups = [...effectiveArcheryGroups, ...textProtocolErrorGroups];
+          if (ownedCalls) {
+            const guardedArchery = guardToolResultGroups(effectiveArcheryGroups);
+            if (guardedArchery.changed) {
+              const s = guardedArchery.stats;
+              console.log(`[ToolResultGuard] nonStream archery 护栏生效: ${s.originalChars}->${s.finalChars} chars (saved=${s.savedChars}, numFold=${s.numericArrayFolds}, b64Fold=${s.base64Folds}, hexFold=${s.hexFolds}, repFold=${s.repeatLineFolds}, itemCut=${s.itemTruncations}, batchCut=${s.batchTruncations})`);
+            }
+            currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, guardedArchery.groups));
+          } else {
+            const guardedArchery = guardToolResultGroups(combinedArcheryGroups);
+            if (guardedArchery.changed) {
+              const s = guardedArchery.stats;
+              console.log(`[ToolResultGuard] nonStream archery 护栏生效: ${s.originalChars}->${s.finalChars} chars (saved=${s.savedChars}, numFold=${s.numericArrayFolds}, b64Fold=${s.base64Folds}, hexFold=${s.hexFolds}, repFold=${s.repeatLineFolds}, itemCut=${s.itemTruncations}, batchCut=${s.batchTruncations})`);
+            }
+            currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(guardedArchery.groups));
+          }
 
           let archeryLoopCompacted = false;
           {
@@ -896,6 +982,25 @@ class NonStreamHandler {
               }
             }
           }
+          currentMessagesForNonStreamLoop = await applyTavernToolLoop({
+            pluginManager,
+            messages: currentMessagesForNonStreamLoop,
+            requestPreprocessorConfig,
+            requestId: requestPreprocessorConfig?.tavernContext?.requestId || originalBody.requestId || originalBody.messageId,
+            model: originalBody?.model,
+            recursionDepth,
+            maxRecursion,
+            silentLoopSteps,
+            getBudget: () => (budgetGuard
+              ? {
+                  estimated: budgetGuard.estimate({ ...originalBody, messages: currentMessagesForNonStreamLoop }),
+                  limit: budgetGuard.limit || 0,
+                  compacted: archeryLoopCompacted,
+                }
+              : (archeryLoopCompacted ? { estimated: 0, limit: 0, compacted: true } : null)),
+            toolEvents: stepToolEvents,
+            loggerPrefix: '[VCP NonStream Loop Archery]',
+          });
 
           if (archeryStatusSummaryItems.length > 0) {
             visibleToolResults.push(`\n[本轮工具调用摘要:]\n${archeryStatusSummaryItems.join('；')}。\n[本轮工具调用摘要结束]\n`);
@@ -980,9 +1085,32 @@ class NonStreamHandler {
           touchRequestActivity?.();
         }, 5000);
         nonStreamActivityTimer.unref?.();
+        let effectiveNormalCalls = normalCalls;
         let toolResults;
         try {
-            toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName });
+          if (isTavernPhaseActive('before_tool_exec', requestPreprocessorConfig)) {
+            const guarded = await Promise.all(normalCalls.map(tc => runTavernBeforeToolGuard(tc, currentMessagesForNonStreamLoop)));
+            const allowedCalls = [];
+            const allowedIndices = [];
+            effectiveNormalCalls = normalCalls.map((tc, i) => (guarded[i].blocked ? tc : guarded[i].toolCall));
+            toolResults = new Array(normalCalls.length);
+            for (let i = 0; i < guarded.length; i++) {
+              if (guarded[i].blocked) {
+                toolResults[i] = guarded[i].syntheticResult;
+              } else {
+                allowedIndices.push(i);
+                allowedCalls.push(effectiveNormalCalls[i]);
+              }
+            }
+            if (allowedCalls.length > 0) {
+              const execResults = await toolExecutor.executeAll(allowedCalls, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName, ...(this.context.vcpContext ? { vcpContext: this.context.vcpContext } : {}) });
+              for (let j = 0; j < allowedIndices.length; j++) {
+                toolResults[allowedIndices[j]] = execResults[j];
+              }
+            }
+          } else {
+            toolResults = await toolExecutor.executeAll(normalCalls, clientIp, currentMessagesForNonStreamLoop, { sourceServerName: this.context.sourceServerName, ...(this.context.vcpContext ? { vcpContext: this.context.vcpContext } : {}) });
+          }
         } finally {
           clearInterval(nonStreamActivityTimer);
           touchRequestActivity?.();
@@ -990,8 +1118,8 @@ class NonStreamHandler {
         const normalCallLogs = (() => {
           let logs = [];
           if (writeChatLog) {
-            for (let i = 0; i < normalCalls.length; i++) {
-              logs.push({ tool: normalCalls[i], result: toolResults[i]?.content });
+            for (let i = 0; i < effectiveNormalCalls.length; i++) {
+              logs.push({ tool: effectiveNormalCalls[i], result: toolResults[i]?.content });
             }
           }
           return logs;
@@ -999,8 +1127,8 @@ class NonStreamHandler {
 
         // VCP 信息展示 - 批量包裹为单个 USER 角色
         const toolStatusSummaryItems = [...archeryStatusSummaryItems];
-        for (let i = 0; i < normalCalls.length; i++) {
-          const toolCall = normalCalls[i];
+        for (let i = 0; i < effectiveNormalCalls.length; i++) {
+          const toolCall = effectiveNormalCalls[i];
           const result = toolResults[i];
           const forceThisOne = !shouldShowVCP && toolCall.markHistory;
           const isError = !result?.success || (result?.raw && this.context.isToolResultError(result.raw));
@@ -1020,6 +1148,16 @@ class NonStreamHandler {
           const isTimeout = isError && !isRejected && /超时|timeout|timed\s*out|DIRECT_TOOL_TIMEOUT|TIMEOUT/i.test(errorText);
           const statusText = isRejected ? '调用拒绝' : (isTimeout ? '调用超时' : (isError ? '调用失败' : '调用成功'));
           toolStatusSummaryItems.push(`${toolCall.name} ${statusText}${result?.recordId ? ` (记录ID: ${result.recordId})` : ''}`);
+
+          const observedNormal = observeTavernTool(requestPreprocessorConfig, () => ({
+            name: toolCall.name,
+            args: toolCall.args || {},
+            success: !isError,
+            error: isError ? errorText : null,
+            result,
+            archery: false,
+          }));
+          if (observedNormal) stepToolEvents.push(observedNormal);
 
           if (shouldShowVCP || forceThisOne) {
             const vcpText = vcpInfoHandler.streamVcpInfo(null, originalBody.model, toolCall.name, result.success ? 'success' : 'error', result.raw || result.error, abortController);
@@ -1067,8 +1205,14 @@ class NonStreamHandler {
           ...textProtocolErrorGroups
         ];
         const modelResultGroups = intraTurnGuard.guardGroups(rawModelResultGroups, { calls: normalCalls.concat(archeryCalls), hop: recursionDepth + 1 });
-        if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, modelResultGroups));
-        else currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(modelResultGroups, maybeTranslateToolPayloadMedia));
+        const guardedNormal = guardToolResultGroups(modelResultGroups);
+        const safeModelResultGroups = guardedNormal.groups;
+        if (guardedNormal.changed) {
+          const s = guardedNormal.stats;
+          console.log(`[ToolResultGuard] nonStream normal 护栏生效: ${s.originalChars}->${s.finalChars} chars (saved=${s.savedChars}, numFold=${s.numericArrayFolds}, b64Fold=${s.base64Folds}, hexFold=${s.hexFolds}, repFold=${s.repeatLineFolds}, itemCut=${s.itemTruncations}, batchCut=${s.batchTruncations})`);
+        }
+        if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, safeModelResultGroups));
+        else currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(safeModelResultGroups, maybeTranslateToolPayloadMedia));
 
         let normalLoopCompacted = false;
         {
@@ -1093,6 +1237,25 @@ class NonStreamHandler {
             }
           }
         }
+        currentMessagesForNonStreamLoop = await applyTavernToolLoop({
+          pluginManager,
+          messages: currentMessagesForNonStreamLoop,
+          requestPreprocessorConfig,
+          requestId: requestPreprocessorConfig?.tavernContext?.requestId || originalBody.requestId || originalBody.messageId,
+          model: originalBody?.model,
+          recursionDepth,
+          maxRecursion,
+          silentLoopSteps,
+          getBudget: () => (budgetGuard
+            ? {
+                estimated: budgetGuard.estimate({ ...originalBody, messages: currentMessagesForNonStreamLoop }),
+                limit: budgetGuard.limit || 0,
+                compacted: normalLoopCompacted,
+              }
+            : (normalLoopCompacted ? { estimated: 0, limit: 0, compacted: true } : null)),
+          toolEvents: stepToolEvents,
+          loggerPrefix: '[VCP NonStream Loop]',
+        });
 
         await loopBreakpoint();
         if (abortController?.signal.aborted || res.destroyed || res.writableEnded) break;
@@ -1207,6 +1370,17 @@ class NonStreamHandler {
     // OneRing 由主流程在整轮完成且响应发送完成后提交。
     const finalCompleted = completed && !(abortController && abortController.signal.aborted) && !res.destroyed;
     const finalAiText = oneRingAssistantTurnParts.join('\n');
+    if (finalCompleted) {
+      await applyTavernAfterResponse({
+        pluginManager,
+        messages: currentMessagesForNonStreamLoop,
+        requestPreprocessorConfig,
+        responseText: finalAiText,
+        finishReason: finalJsonResponse?.choices?.[0]?.finish_reason || 'stop',
+        requestId: requestPreprocessorConfig?.tavernContext?.requestId || originalBody?.requestId || null,
+        model: originalBody.model,
+      });
+    }
     if (!res.writableEnded && !res.destroyed) {
       // A blocking checkpoint may have already opened SSE before an upstream JSON fallback.
       if (res.headersSent && String(res.getHeader?.('Content-Type')).includes('text/event-stream')) {

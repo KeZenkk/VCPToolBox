@@ -339,7 +339,14 @@ class CapturePreprocessor {
         const settledResults = await Promise.all(promises);
 
         // --- Inject results into user message ---
-        let userContent = lastUserMessage.content;
+        const rawOriginalContent = lastUserMessage.content;
+        const preCaptureContent = Array.isArray(rawOriginalContent)
+            ? rawOriginalContent.map(part => (part && typeof part === 'object' ? { ...part } : part))
+            : (rawOriginalContent && typeof rawOriginalContent === 'object'
+                ? { ...rawOriginalContent }
+                : rawOriginalContent);
+
+        let userContent = rawOriginalContent;
         if (typeof userContent === 'string') {
             userContent = [{ type: 'text', text: userContent }];
         } else if (Array.isArray(userContent)) {
@@ -350,10 +357,15 @@ class CapturePreprocessor {
             return messages;
         }
 
+        const capturedParts = [];
         for (const result of settledResults) {
             if (result.status === 'success') {
                 if (result.data && Array.isArray(result.data.content)) {
-                    userContent.push(...result.data.content);
+                    for (const part of result.data.content) {
+                        const cloned = part && typeof part === 'object' ? { ...part } : part;
+                        userContent.push(cloned);
+                        capturedParts.push(cloned);
+                    }
                 }
             } else {
                 const taskName = result.type === 'screen'
@@ -361,7 +373,9 @@ class CapturePreprocessor {
                     : result.type === 'windowList'
                         ? 'WindowList'
                         : `CameraCapture(${result.index})`;
-                userContent.push({ type: 'text', text: `[Capture Error for ${taskName}: ${result.message}]` });
+                const errPart = { type: 'text', text: `[Capture Error for ${taskName}: ${result.message}]` };
+                userContent.push(errPart);
+                capturedParts.push({ ...errPart });
             }
         }
 
@@ -381,6 +395,19 @@ class CapturePreprocessor {
         }
 
         lastUserMessage.content = mergedContent;
+
+        // 挂非枚举数组元数据，供 CCE sessionSurface 在 tail_ephemeral / epoch_delta_replay 下
+        // 经双盲锚点哈希核验后把运行时截图/窗口列表/报错无损抽离至瞬态尾叶，彻底消除跨轮原地蒸发破缓存。
+        if (capturedParts.length > 0) {
+            const existingMeta = Array.isArray(messages.__vcpCaptureMeta) ? messages.__vcpCaptureMeta : [];
+            const nextMeta = [...existingMeta, { preCaptureContent, capturedParts }];
+            Object.defineProperty(messages, '__vcpCaptureMeta', {
+                value: nextMeta,
+                enumerable: false,
+                configurable: true,
+                writable: true,
+            });
+        }
 
         return messages;
     }
