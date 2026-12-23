@@ -39,6 +39,29 @@ const CONTROLLED_PLAN_REASONS = Object.freeze(new Set([
 ]));
 
 const SYSTEM_ROLES = new Set(['system', 'developer']);
+const HOST_TRAY_HEADER_PREFIX = '[系统提示:]';
+
+function isHostTrayContent(content) {
+  if (typeof content !== 'string') return false;
+  return content.startsWith(`${HOST_TRAY_HEADER_PREFIX}\n`)
+    || content.startsWith(`${HOST_TRAY_HEADER_PREFIX}\r\n`);
+}
+
+function isRelocatableSystemTrayMessage(msg) {
+  return Boolean(msg && msg.role === 'system' && isHostTrayContent(msg.content));
+}
+
+function countLeadingStaticSystemMessages(messages) {
+  let count = 0;
+  while (
+    count < messages.length
+    && SYSTEM_ROLES.has(messages[count]?.role)
+    && !isRelocatableSystemTrayMessage(messages[count])
+  ) {
+    count += 1;
+  }
+  return count;
+}
 
 function preserveArrayMetadata(source, target) {
   if (!Array.isArray(source) || !Array.isArray(target) || source === target) {
@@ -219,16 +242,82 @@ function inspectMediaAndCache(messages) {
 
 function hasRoleHierarchyViolation(baseMessages, candidateMessages) {
   if (!Array.isArray(baseMessages) || !Array.isArray(candidateMessages)) return false;
-  const len = Math.min(baseMessages.length, candidateMessages.length);
-  for (let i = 0; i < len; i++) {
-    const br = baseMessages[i]?.role;
-    const cr = candidateMessages[i]?.role;
+
+  // 1. 前导静态 system/developer 区间必须严格按原下标守恒（禁删、禁减、禁增、禁降、禁挪）
+  const baseLeadingSys = countLeadingStaticSystemMessages(baseMessages);
+  const candLeadingSys = countLeadingStaticSystemMessages(candidateMessages);
+  if (baseLeadingSys !== candLeadingSys) return true;
+
+  // 2. 非前导区仅允许已存在于 base 中的宿主 system 托盘（[系统提示:]）整体重定位/合并或空壳回收；
+  //    严禁无源新增非前导 system、严禁将 user/assistant/tool 升格为 system、严禁把 system 托盘降级为非系统角色，
+  //    且非托盘的普通 system/developer 消息仍严格按位守恒。
+  const baseTail = baseMessages.slice(baseLeadingSys);
+  const candTail = candidateMessages.slice(candLeadingSys);
+
+  const baseNonSystemContents = new Set();
+  const baseTraySysContents = new Set();
+  const baseRest = [];
+  let baseTraySysCount = 0;
+  let baseNonSysTrayCount = 0;
+  for (const msg of baseTail) {
+    if (isRelocatableSystemTrayMessage(msg)) {
+      baseTraySysCount += 1;
+      baseTraySysContents.add(msg.content);
+      continue;
+    }
+    if (msg && !SYSTEM_ROLES.has(msg.role)) {
+      if (typeof msg.content === 'string') {
+        baseNonSystemContents.add(msg.content);
+        if (isHostTrayContent(msg.content)) baseNonSysTrayCount += 1;
+      }
+    }
+    baseRest.push(msg);
+  }
+
+  const candRest = [];
+  let candTraySysCount = 0;
+  let candNonSysTrayCount = 0;
+  for (const msg of candTail) {
+    if (isRelocatableSystemTrayMessage(msg)) {
+      // 严禁把原本非 system 角色的消息借壳升格为 system 托盘
+      if (baseNonSystemContents.has(msg.content)) return true;
+      candTraySysCount += 1;
+      continue;
+    }
+    if (msg && !SYSTEM_ROLES.has(msg.role) && typeof msg.content === 'string') {
+      // 严禁把原有 system 托盘降级为非系统角色
+      if (baseTraySysContents.has(msg.content)) return true;
+      if (isHostTrayContent(msg.content)) candNonSysTrayCount += 1;
+    }
+    candRest.push(msg);
+  }
+
+  // 非前导 system 托盘数量守恒：无源禁生、有源禁膨胀；若归零则绝不允许转化为非系统托盘
+  if (baseTraySysCount === 0) {
+    if (candTraySysCount > 0) return true;
+  } else {
+    if (candTraySysCount > baseTraySysCount) return true;
+    if (candTraySysCount === 0 && candNonSysTrayCount > baseNonSysTrayCount) return true;
+  }
+
+  // 3. 剥离合法重定位的宿主 system 托盘后，剩余消息序列严格按角色层级守恒
+  const minLen = Math.min(baseRest.length, candRest.length);
+  for (let i = 0; i < minLen; i++) {
+    const br = baseRest[i]?.role;
+    const cr = candRest[i]?.role;
     if (!br || !cr || br === cr) continue;
     const baseSys = SYSTEM_ROLES.has(br);
     const candSys = SYSTEM_ROLES.has(cr);
     // 严禁把 system/developer 降级为非系统角色，或把 user/tool/assistant 升格为系统角色
     if (baseSys !== candSys) return true;
   }
+  for (let i = minLen; i < baseRest.length; i++) {
+    if (SYSTEM_ROLES.has(baseRest[i]?.role)) return true;
+  }
+  for (let i = minLen; i < candRest.length; i++) {
+    if (SYSTEM_ROLES.has(candRest[i]?.role)) return true;
+  }
+
   return false;
 }
 

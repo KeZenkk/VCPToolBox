@@ -22,10 +22,11 @@
         "MEMORY_THINKING_TRAY_ROLE": {
             "type": "string", "default": "user", "description": "默认托盘角色 user 或 system"
         },
-        "MEMORY_THINKING_TRAY_MODEL_RULES": {
-            "type": "string", "default": "[{\"model\":\"gpt-6\",\"role\":\"system\",\"depth\":2}]",
-            "description": "JSON 数组，按 model 子串忽略大小写，首条有效命中覆盖 role 和 depth；[] 禁用"
-        },
+    "MEMORY_THINKING_TRAY_MODEL_RULES": {
+      "type": "string",
+      "default": "[{\"model\":\"gpt-6\",\"role\":\"system\",\"depth\":2},{\"model\":\"claude\",\"role\":\"user\",\"depth\":3,\"cacheBreakpoint\":true},{\"model\":\"opus\",\"role\":\"user\",\"depth\":3,\"cacheBreakpoint\":true}]",
+      "description": "JSON 数组，按 model 子串忽略大小写，首条有效命中覆盖 role、depth 与可选 cacheBreakpoint；[] 禁用"
+    },
         "MEMORY_THINKING_TRAY_CACHE_BREAKPOINT": {
             "type": "boolean",
             "default": false,

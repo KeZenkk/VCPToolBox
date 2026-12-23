@@ -34,6 +34,8 @@ const RAG_SURFACE_MODES = Object.freeze({
 const SURFACE_LEAF_SOURCE_KIND = 'surface_leaf';
 const SURFACE_LEAF_SCOPE = 'surface:leaf';
 const LEADING_SYSTEM_NOTICE_RE = /^\s*\[系统通知[:：]?\][\s\S]*?\[系统通知结束\]\s*/;
+const STANDALONE_SYSTEM_NOTICE_RE = /^\s*\[系统通知[:：]?\][\s\S]*?\[系统通知结束\]\s*$/;
+const CAPTURE_LEAF_HEADER = '[系统提示:]\n[本轮实时采集画面与信息]';
 const TRAILING_SCREENSHOT_ARCHIVE_INLINE_RE = /\r?\n[ \t]*(\[本轮截图存档\][ \t]+file:\/\/\/[^\r\n]+)[ \t]*$/;
 const STANDALONE_SCREENSHOT_ARCHIVE_RE = /^[ \t]*(\[本轮截图存档\][ \t]+file:\/\/\/[^\r\n]+)[ \t]*$/;
 const EMPTY_RAG_DIVIDER_RE = /^[—─\-=]{3,}\s*以上是过往记忆区\s*[—─\-=]{3,}$/;
@@ -122,30 +124,67 @@ function isStandaloneSystemReminderMessage(message) {
 }
 
 /**
- * O(N) 无回溯地从字符串末尾提取最后一个完整闭合的 <system-reminder>...</system-reminder> 宿主提醒块。
- * 绝不跨块吞并用户正文前部手写的 <system-reminder> 示例。
+ * 识别 VCPTavern relative/depth 注入的独立 `[系统通知]...[系统通知结束]` 宿主消息
+ * （如 deepseekmemochat.json rule-1768242054809），仍须经 clientHashSet 双盲核验，绝不误伤用户正文。
  */
-function extractTrailingSystemReminderFromText(text) {
-  if (typeof text !== 'string' || !text) return null;
+function isStandaloneSystemNoticeMessage(message) {
+  if (!message || message.role !== 'user') return false;
+  if (typeof message.content === 'string') {
+    return STANDALONE_SYSTEM_NOTICE_RE.test(message.content);
+  }
+  if (Array.isArray(message.content) && message.content.length > 0) {
+    if (!message.content.every((p) => p && p.type === 'text' && typeof p.text === 'string')) return false;
+    const joined = message.content.map((p) => p.text).join('\n');
+    return STANDALONE_SYSTEM_NOTICE_RE.test(joined);
+  }
+  return false;
+}
+
+/**
+ * O(N) 无回溯地从字符串末尾提取最后一个完整闭合的 <system-reminder>...</system-reminder> 宿主提醒块。
+ * 优先按标准拼接分隔符（\r\n\r\n 或 \n\n）精确还原（保住用户正文末尾自带的空格/换行），
+ * 同时保留贪婪剥离备选供双盲哈希校验，绝不跨块吞并用户正文前部手写的 <system-reminder> 示例。
+ */
+function extractTrailingSystemReminderCandidatesFromText(text) {
+  if (typeof text !== 'string' || !text) return [];
   const trimmedEnd = text.replace(/[ \t]+$/, '');
   const closeTag = '</system-reminder>';
   const openTag = '<system-reminder>';
   const lower = trimmedEnd.toLowerCase();
-  if (!lower.endsWith(closeTag)) return null;
+  if (!lower.endsWith(closeTag)) return [];
   const closeIdx = trimmedEnd.length - closeTag.length;
   const openIdx = lower.lastIndexOf(openTag, closeIdx);
-  if (openIdx === -1) return null;
-  if (lower.indexOf(closeTag, openIdx) !== closeIdx) return null;
+  if (openIdx === -1) return [];
+  if (lower.indexOf(closeTag, openIdx) !== closeIdx) return [];
   const reminderText = trimmedEnd.slice(openIdx).trim();
   const before = trimmedEnd.slice(0, openIdx);
   if (!before.trim()) {
-    return { reminderText, strippedText: '', standalone: true };
+    return [{ reminderText, strippedText: '', standalone: true }];
+  }
+
+  const results = [];
+  const seen = new Set();
+  const pushCandidate = (strippedText) => {
+    if (!strippedText || seen.has(strippedText)) return;
+    seen.add(strippedText);
+    results.push({ reminderText, strippedText, standalone: false });
+  };
+
+  if (before.endsWith('\r\n\r\n')) {
+    pushCandidate(before.slice(0, -4));
+  } else if (before.endsWith('\n\n')) {
+    pushCandidate(before.slice(0, -2));
   }
   const sepMatch = before.match(/(?:\r?\n[ \t]*)+$/);
-  if (!sepMatch) return null;
-  const strippedText = before.slice(0, sepMatch.index);
-  if (!strippedText) return null;
-  return { reminderText, strippedText, standalone: false };
+  if (sepMatch) {
+    pushCandidate(before.slice(0, sepMatch.index));
+  }
+  return results;
+}
+
+function extractTrailingSystemReminderFromText(text) {
+  const candidates = extractTrailingSystemReminderCandidatesFromText(text);
+  return candidates.length > 0 ? candidates[0] : null;
 }
 
 /**
@@ -254,14 +293,14 @@ function stripTrailingScreenshotArchiveFromContent(content) {
  * 与 VCPTavern._updateLastTextInContent 对称（支持 [text, image_url] 与纯图追加 standalone text part），
  * 仅用于与客户端锚点哈希双盲对拍后确认属宿主注入，绝不误伤用户手写正文。
  */
-function stripTrailingSystemReminderFromContent(content) {
+function stripTrailingSystemReminderCandidatesFromContent(content) {
   if (typeof content === 'string') {
-    const extracted = extractTrailingSystemReminderFromText(content);
-    if (!extracted || extracted.standalone || !extracted.strippedText.trim()) return null;
-    return {
-      reminderText: extracted.reminderText,
-      strippedContent: extracted.strippedText,
-    };
+    return extractTrailingSystemReminderCandidatesFromText(content)
+      .filter((extracted) => !extracted.standalone && extracted.strippedText.trim())
+      .map((extracted) => ({
+        reminderText: extracted.reminderText,
+        strippedContent: extracted.strippedText,
+      }));
   }
   if (Array.isArray(content) && content.length > 0) {
     let lastTextIdx = -1;
@@ -272,41 +311,51 @@ function stripTrailingSystemReminderFromContent(content) {
         break;
       }
     }
-    if (lastTextIdx === -1) return null;
+    if (lastTextIdx === -1) return [];
     const targetPart = content[lastTextIdx];
-    const extracted = extractTrailingSystemReminderFromText(targetPart.text);
-    if (!extracted) return null;
-    if (extracted.standalone) {
-      if (content.length <= 1) return null;
+    const extractedList = extractTrailingSystemReminderCandidatesFromText(targetPart.text);
+    const results = [];
+    for (const extracted of extractedList) {
+      if (extracted.standalone) {
+        if (content.length <= 1) continue;
+        const nextParts = content.slice();
+        nextParts.splice(lastTextIdx, 1);
+        results.push({
+          reminderText: extracted.reminderText,
+          strippedContent: nextParts,
+        });
+        continue;
+      }
       const nextParts = content.slice();
-      nextParts.splice(lastTextIdx, 1);
-      return {
+      if (extracted.strippedText.length > 0) {
+        nextParts[lastTextIdx] = { ...targetPart, text: extracted.strippedText };
+      } else if (nextParts.length > 1) {
+        nextParts.splice(lastTextIdx, 1);
+      } else {
+        continue;
+      }
+      results.push({
         reminderText: extracted.reminderText,
         strippedContent: nextParts,
-      };
+      });
     }
-    const nextParts = content.slice();
-    if (extracted.strippedText.length > 0) {
-      nextParts[lastTextIdx] = { ...targetPart, text: extracted.strippedText };
-    } else if (nextParts.length > 1) {
-      nextParts.splice(lastTextIdx, 1);
-    } else {
-      return null;
-    }
-    return {
-      reminderText: extracted.reminderText,
-      strippedContent: nextParts,
-    };
+    return results;
   }
-  return null;
+  return [];
+}
+
+function stripTrailingSystemReminderFromContent(content) {
+  const candidates = stripTrailingSystemReminderCandidatesFromContent(content);
+  return candidates.length > 0 ? candidates[0] : null;
 }
 
 /**
  * 构造用户消息的宿主装饰剥离候选（最小改动优先）：
- * 宿主可能依次施加前导 [系统通知]、尾部 [本轮截图存档]、以及最外层尾部 VCPTavern <system-reminder>，
+ * 宿主可能依次施加前导 [系统通知]、CapturePreprocessor 运行时截图/采集报错、
+ * 尾部 [本轮截图存档]、以及最外层尾部 VCPTavern <system-reminder>，
  * 按子集顺序构造候选；所有候选都必须通过客户端原始锚点 contentHash 双盲核验才会生效。
  */
-function buildStrippedUserDecorationCandidates(content) {
+function buildStrippedUserDecorationCandidates(content, captureMetaList = null) {
   const candidates = [];
   const pushBaseCandidates = (baseContent, trailingReminderText = null) => {
     const appendReminder = (parts) => {
@@ -344,14 +393,53 @@ function buildStrippedUserDecorationCandidates(content) {
 
   pushBaseCandidates(content, null);
 
-  const reminderOnly = stripTrailingSystemReminderFromContent(content);
-  if (reminderOnly) {
+  const reminderCandidates = stripTrailingSystemReminderCandidatesFromContent(content);
+  for (const reminderOnly of reminderCandidates) {
     candidates.push({
       noticeText: reminderOnly.reminderText,
       strippedContent: reminderOnly.strippedContent,
       extractedReminderText: reminderOnly.reminderText,
     });
     pushBaseCandidates(reminderOnly.strippedContent, reminderOnly.reminderText);
+  }
+
+  // CapturePreprocessor 运行时截图/窗口列表/采集报错剥离候选（同样受 clientHashSet 双盲保护）
+  if (Array.isArray(captureMetaList) && captureMetaList.length > 0) {
+    const outerReminder = reminderCandidates.length > 0 ? reminderCandidates[0] : null;
+    const afterReminderContent = outerReminder ? outerReminder.strippedContent : content;
+    const outerArchive = stripTrailingScreenshotArchiveFromContent(afterReminderContent);
+    const trailingReminderText = outerReminder ? outerReminder.reminderText : null;
+    const archiveText = outerArchive ? outerArchive.archiveText : null;
+
+    for (let idx = captureMetaList.length - 1; idx >= 0; idx--) {
+      const meta = captureMetaList[idx];
+      if (!meta || !Array.isArray(meta.capturedParts) || meta.capturedParts.length === 0) continue;
+      const leafParts = meta.capturedParts.map((part) => (part && typeof part === 'object' ? { ...part } : part));
+      if (archiveText) {
+        leafParts.push({ type: 'text', text: archiveText });
+      }
+
+      const preContent = meta.preCaptureContent;
+      const preNotice = stripLeadingSystemNoticeFromContent(preContent);
+      const noticePartsDirect = trailingReminderText ? [trailingReminderText] : [];
+      candidates.push({
+        noticeText: noticePartsDirect.join('\n\n'),
+        strippedContent: preContent,
+        capturedLeafParts: leafParts,
+        ...(archiveText ? { extractedArchiveText: archiveText } : {}),
+        ...(trailingReminderText ? { extractedReminderText: trailingReminderText } : {}),
+      });
+      if (preNotice) {
+        const noticePartsWithLead = [preNotice.noticeText, ...(trailingReminderText ? [trailingReminderText] : [])];
+        candidates.push({
+          noticeText: noticePartsWithLead.join('\n\n'),
+          strippedContent: preNotice.strippedContent,
+          capturedLeafParts: leafParts,
+          ...(archiveText ? { extractedArchiveText: archiveText } : {}),
+          ...(trailingReminderText ? { extractedReminderText: trailingReminderText } : {}),
+        });
+      }
+    }
   }
   return candidates;
 }
@@ -377,17 +465,27 @@ function mapMessagesToClientAnchors(messages, clientAnchors = [], options = {}) 
     leadingSystemCount += 1;
   }
 
-  // 识别宿主托盘消息：以 [系统提示:] 开头（或叶模式下 VCPTavern 独立 push 的纯 <system-reminder>）且不与客户端锚点同哈希
+  // 识别宿主托盘消息：以 [系统提示:] 开头（或叶模式下 VCPTavern 独立注入的纯 <system-reminder> / 独立 [系统通知]）且不与客户端锚点同哈希
   const clientHashSet = new Set(clientAnchors.map((a) => `${a.role}:${a.contentHash || ''}`));
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    const isTavernStandalone = extractSystemNotice && isStandaloneSystemReminderMessage(msg);
+    const isTavernStandalone = extractSystemNotice
+      && (isStandaloneSystemReminderMessage(msg) || isStandaloneSystemNoticeMessage(msg));
     if (isHostTrayMessage(msg) || isTavernStandalone) {
       const canonicalDigest = deterministicMessageDigest(msg);
       const rawDigest = deterministicContentDigest(extractMessageText(msg.content));
       if (!clientHashSet.has(`${msg.role}:${canonicalDigest}`) && !clientHashSet.has(`${msg.role}:${rawDigest}`)) {
         hostTrayIndices.add(i);
       }
+    }
+  }
+
+  const captureMetaList = Array.isArray(messages.__vcpCaptureMeta) ? messages.__vcpCaptureMeta : null;
+  let lastNonTrayUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (!hostTrayIndices.has(i) && messages[i]?.role === 'user') {
+      lastNonTrayUserIdx = i;
+      break;
     }
   }
 
@@ -413,7 +511,10 @@ function mapMessagesToClientAnchors(messages, clientAnchors = [], options = {}) 
       if (!extractSystemNotice || msgRole !== 'user' || !cand?.contentHash) return null;
       if (hashMatches(cand.contentHash)) return null;
       if (decorationCandidates === null) {
-        decorationCandidates = buildStrippedUserDecorationCandidates(msg.content);
+        decorationCandidates = buildStrippedUserDecorationCandidates(
+          msg.content,
+          msgIdx === lastNonTrayUserIdx ? captureMetaList : null
+        );
       }
       for (const item of decorationCandidates) {
         const strippedMsg = { ...msg, content: item.strippedContent };
@@ -1368,7 +1469,13 @@ function projectSessionSurfaceRag({
     for (let i = 0; i < messages.length; i++) {
       if (extractedNoticesByMsgIndex.has(i)) {
         const noticeObj = extractedNoticesByMsgIndex.get(i);
-        extractedNoticeTexts.push(noticeObj.noticeText);
+        if (noticeObj.noticeText) extractedNoticeTexts.push(noticeObj.noticeText);
+        if (Array.isArray(noticeObj.capturedLeafParts) && noticeObj.capturedLeafParts.length > 0) {
+          deferredTailTrays.push({
+            role: 'user',
+            content: [{ type: 'text', text: CAPTURE_LEAF_HEADER }, ...noticeObj.capturedLeafParts],
+          });
+        }
         stats.extractedNoticesCount += 1;
       }
       if (!hostTrayIndices.has(i)) continue;
@@ -1498,12 +1605,18 @@ function projectSessionSurfaceRag({
       });
     }
 
-    // 4b) 处理当前消息本体（若被剥离了 RAG 区块或 [系统通知] 则生成清理后的副本，不原地污染原对象）
+    // 4b) 处理当前消息本体（若被剥离了 RAG 区块、[系统通知] 或 CapturePreprocessor 运行时采集则生成清理后的副本，不原地污染原对象）
     let baseMsg = origMsg;
     if ((isTailEphemeral || isEpochDeltaReplay) && canMoveTrayToTail && extractedNoticesByMsgIndex.has(i)) {
       const noticeObj = extractedNoticesByMsgIndex.get(i);
       if (isTailEphemeral) {
-        extractedNoticeTexts.push(noticeObj.noticeText);
+        if (noticeObj.noticeText) extractedNoticeTexts.push(noticeObj.noticeText);
+        if (Array.isArray(noticeObj.capturedLeafParts) && noticeObj.capturedLeafParts.length > 0) {
+          deferredTailTrays.push({
+            role: 'user',
+            content: [{ type: 'text', text: CAPTURE_LEAF_HEADER }, ...noticeObj.capturedLeafParts],
+          });
+        }
         stats.extractedNoticesCount += 1;
       }
       baseMsg = { ...origMsg, content: noticeObj.strippedContent };
@@ -1619,6 +1732,7 @@ module.exports = {
   computeRagScopeKey,
   isHostTrayMessage,
   isStandaloneSystemReminderMessage,
+  isStandaloneSystemNoticeMessage,
   stripLeadingSystemNoticeFromContent,
   stripTrailingScreenshotArchiveFromContent,
   stripTrailingSystemReminderFromContent,

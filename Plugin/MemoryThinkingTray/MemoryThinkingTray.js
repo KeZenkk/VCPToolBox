@@ -114,7 +114,8 @@ function resolvePlacement(config) {
     const depth = /^\d+$/.test(String(raw).trim()) ? Number(raw) : NaN;
     const fallback = {
         role: config.MEMORY_THINKING_TRAY_ROLE === 'system' ? 'system' : 'user',
-        depth: Number.isSafeInteger(depth) ? depth : defaults.MEMORY_THINKING_TRAY_DEPTH.default
+        depth: Number.isSafeInteger(depth) ? depth : defaults.MEMORY_THINKING_TRAY_DEPTH.default,
+        cacheBreakpoint: null,
     };
     if (typeof config.model !== 'string' || !config.model) return fallback;
     const model = config.model.toLowerCase();
@@ -123,10 +124,16 @@ function resolvePlacement(config) {
         try { rules = JSON.parse(rules); } catch { return fallback; }
     }
     if (!Array.isArray(rules)) return fallback;
-    return rules.find(rule => typeof rule?.model === 'string' && rule.model.trim() &&
+    const matched = rules.find(rule => typeof rule?.model === 'string' && rule.model.trim() &&
         (rule.role === 'user' || rule.role === 'system') &&
         Number.isSafeInteger(rule.depth) && rule.depth >= 0 &&
-        model.includes(rule.model.trim().toLowerCase())) ?? fallback;
+        model.includes(rule.model.trim().toLowerCase()));
+    if (!matched) return fallback;
+    return {
+        role: matched.role,
+        depth: matched.depth,
+        cacheBreakpoint: typeof matched.cacheBreakpoint === 'boolean' ? matched.cacheBreakpoint : null,
+    };
 }
 class MemoryThinkingTray {
     constructor() {
@@ -141,7 +148,7 @@ class MemoryThinkingTray {
         const effective = { ...this.config, ...config };
         if (!Array.isArray(messages)) return messages;
 
-        const { role, depth } = resolvePlacement(effective);
+        const { role, depth, cacheBreakpoint } = resolvePlacement(effective);
         const replacements = new Map();
         const bodies = [];
         try {
@@ -173,7 +180,13 @@ class MemoryThinkingTray {
         let index = Math.max(leadingSystemCount, output.length - depth);
         // Do not split native assistant tool_calls and their tool result sequence.
         while (index > leadingSystemCount && output[index]?.role === 'tool') index--;
-        const cacheEnabled = String(effective.MEMORY_THINKING_TRAY_CACHE_BREAKPOINT).toLowerCase() === 'true';
+        const hasExplicitGlobalBreakpoint = effective.MEMORY_THINKING_TRAY_CACHE_BREAKPOINT !== undefined
+            && effective.MEMORY_THINKING_TRAY_CACHE_BREAKPOINT !== '';
+        const cacheEnabled = typeof cacheBreakpoint === 'boolean'
+            ? cacheBreakpoint
+            : (hasExplicitGlobalBreakpoint
+                ? String(effective.MEMORY_THINKING_TRAY_CACHE_BREAKPOINT).toLowerCase() === 'true'
+                : false);
         const cacheIndex = cacheEnabled ? markPrefixCacheBreakpoint(output, index) : -1;
         output.splice(index, 0, { role, content: `[系统提示:]\n${body}` });
         if (effective.DebugMode === true) {

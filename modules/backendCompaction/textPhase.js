@@ -10,6 +10,7 @@
 
 const crypto = require('node:crypto');
 const zlib = require('node:zlib');
+const { estimateDenseDigitExtraTokens } = require('../toolResultGuard.js');
 
 const SPAN_CARD_PREFIX = '[VCP-BCMP:';
 const SPAN_HASH_VERSION = 'vcp-bcmp-v1';
@@ -158,7 +159,9 @@ function countTextTokens(text) {
     }
     // Same calibration as contextBudget: each character contributes 1/3 and
     // CJK contributes an extra 1/3, rounded up for a conservative estimate.
-    return Math.ceil((codePoints + cjk) / 3);
+    // High-density digit clusters (e.g. byte arrays `[81,171,213,...]`) add
+    // digit-splitting calibration so Gemini's ~1 token/digit cost is reflected.
+    return Math.ceil((codePoints + cjk) / 3) + estimateDenseDigitExtraTokens(source);
 }
 
 function stringifyToolArgumentsForEstimate(args) {

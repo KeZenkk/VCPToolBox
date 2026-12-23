@@ -72,6 +72,11 @@ const DEFAULT_BACKEND_COMPACTION_CONFIG = Object.freeze({
         minCacheHitRatio: 0.60,
         expectedRemainingHops: 4,
         fullPrefixInvalidationOnRewrite: false,
+        adaptivePrefixProbe: true,
+        adaptiveSlashThresholdRatio: 0.50,
+        adaptiveMinHotCachedTokens: 20000,
+        adaptiveMinExpectedRetainedTokens: 15000,
+        adaptiveBlacklistTtlMs: 7 * 24 * 60 * 60 * 1000,
     }),
     circuitBreaker: Object.freeze({
         failureThreshold: 3,
@@ -262,6 +267,37 @@ function resolveBackendCompactionConfig(raw = null, options = {}) {
             fullPrefixInvalidationOnRewrite: typeof cg.fullPrefixInvalidationOnRewrite === 'boolean'
                 ? cg.fullPrefixInvalidationOnRewrite
                 : DEFAULT_BACKEND_COMPACTION_CONFIG.cacheGate.fullPrefixInvalidationOnRewrite,
+            adaptivePrefixProbe: typeof cg.adaptivePrefixProbe === 'boolean'
+                ? cg.adaptivePrefixProbe
+                : DEFAULT_BACKEND_COMPACTION_CONFIG.cacheGate.adaptivePrefixProbe,
+            adaptiveSlashThresholdRatio: clampNumber(
+                cg.adaptiveSlashThresholdRatio,
+                DEFAULT_BACKEND_COMPACTION_CONFIG.cacheGate.adaptiveSlashThresholdRatio,
+                0.05,
+                0.90,
+                false,
+            ),
+            adaptiveMinHotCachedTokens: clampNumber(
+                cg.adaptiveMinHotCachedTokens,
+                DEFAULT_BACKEND_COMPACTION_CONFIG.cacheGate.adaptiveMinHotCachedTokens,
+                1000,
+                1000000,
+                true,
+            ),
+            adaptiveMinExpectedRetainedTokens: clampNumber(
+                cg.adaptiveMinExpectedRetainedTokens,
+                DEFAULT_BACKEND_COMPACTION_CONFIG.cacheGate.adaptiveMinExpectedRetainedTokens,
+                1000,
+                1000000,
+                true,
+            ),
+            adaptiveBlacklistTtlMs: clampNumber(
+                cg.adaptiveBlacklistTtlMs,
+                DEFAULT_BACKEND_COMPACTION_CONFIG.cacheGate.adaptiveBlacklistTtlMs,
+                60 * 1000,
+                90 * 24 * 60 * 60 * 1000,
+                true,
+            ),
         },
         circuitBreaker: {
             failureThreshold: clampNumber(cb.failureThreshold, DEFAULT_BACKEND_COMPACTION_CONFIG.circuitBreaker.failureThreshold, 1, 20, true),
