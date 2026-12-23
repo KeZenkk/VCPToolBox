@@ -74,9 +74,10 @@ test('low-watermark force:true compacts once, stays idempotent, and Pass 1 repla
             configOverride: {
                 enabled: true,
                 mode: 'on',
-                archive: { dir: archiveDir, storage: 'json', enabled: true },
+                archiveDir,
+                storage: { maxSpans: 200 },
                 telemetry: { enabled: false, dir: telemetryDir },
-                models: { primary: 'mock-summary-model', sidecar: '', fallbacks: [] },
+                models: { primary: 'mock-summary-model', sidecar: '', fallback: '' },
                 asyncPrefetch: { enabled: true },
             },
         });
@@ -161,9 +162,10 @@ test('concurrent force:true calls on the same session return already-running wit
             configOverride: {
                 enabled: true,
                 mode: 'on',
-                archive: { dir: path.join(tmp, 'archive'), storage: 'json', enabled: true },
+                archiveDir: path.join(tmp, 'archive'),
+                storage: { maxSpans: 200 },
                 telemetry: { enabled: false, dir: path.join(tmp, 'telemetry') },
-                models: { primary: 'mock-summary-model', sidecar: '', fallbacks: [] },
+                models: { primary: 'mock-summary-model', sidecar: '', fallback: '' },
             },
         });
         const messages = makeConversation(5, 1600);
@@ -199,9 +201,10 @@ test('force:true safely skips tiny conversations and respects disabled=true', as
             configOverride: {
                 enabled: true,
                 mode: 'on',
-                archive: { dir: path.join(tmp, 'archive'), storage: 'json', enabled: true },
+                archiveDir: path.join(tmp, 'archive'),
+                storage: { maxSpans: 200 },
                 telemetry: { enabled: false, dir: path.join(tmp, 'telemetry') },
-                models: { primary: 'mock-summary-model', sidecar: '', fallbacks: [] },
+                models: { primary: 'mock-summary-model', sidecar: '', fallback: '' },
             },
         });
         const tiny = [
