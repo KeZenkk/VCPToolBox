@@ -1278,6 +1278,120 @@ app.post('/v1/chatvcp/completions', async (req, res) => {
     }
 });
 
+// Lightweight manual remote trigger for backendCompaction (thin client button, never mutates chat history).
+app.post('/v1/compaction/trigger', async (req, res) => {
+    const abortController = new AbortController();
+    const onClose = () => {
+        if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
+    try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        if (!Array.isArray(body.messages) || body.messages.length === 0) {
+            return res.status(400).json({ ok: false, error: 'messages array is required' });
+        }
+        const backendCompaction = require('./modules/backendCompaction/index.js');
+        const control = backendCompaction.resolveRequestCompactionControl({
+            vcpchatExtensions: body.vcpchatExtensions,
+            headers: req.headers,
+        });
+        if (control.disabled) {
+            return res.status(409).json({
+                ok: false,
+                skipped: true,
+                reason: 'request-disabled',
+                error: '当前会话或请求已关闭后端压缩',
+            });
+        }
+        let processedMessages = body.messages;
+        if (ENABLE_ROLE_DIVIDER) {
+            const roleDivider = require('./modules/roleDivider.js');
+            processedMessages = roleDivider.process(processedMessages, {
+                ignoreList: ROLE_DIVIDER_IGNORE_LIST,
+                switches: {
+                    system: ROLE_DIVIDER_SYSTEM,
+                    assistant: ROLE_DIVIDER_ASSISTANT,
+                    user: ROLE_DIVIDER_USER,
+                },
+                scanSwitches: {
+                    system: ROLE_DIVIDER_SCAN_SYSTEM,
+                    assistant: ROLE_DIVIDER_SCAN_ASSISTANT,
+                    user: ROLE_DIVIDER_SCAN_USER,
+                },
+                removeDisabledTags: ROLE_DIVIDER_REMOVE_DISABLED_TAGS,
+                skipCount: 1,
+            });
+        }
+        const parsedLimit = Number(body.contextTokenLimit);
+        const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.floor(parsedLimit) : 1_000_000;
+        const extReqCtx = body.vcpchatExtensions?.requestContext;
+        const sessionId = String(
+            body.sessionId
+            || body.conversationId
+            || extReqCtx?.sessionId
+            || extReqCtx?.topicId
+            || extReqCtx?.chatId
+            || ''
+        ).trim();
+        const requestId = String(body.requestId || extReqCtx?.requestId || `manual-compact-${Date.now()}`).trim();
+        const result = await backendCompaction.compactBeforeUpstream({
+            messages: processedMessages,
+            limit,
+            flowlock: Boolean(body.flowlock === true || extReqCtx?.flowlock === true),
+            requestId,
+            sessionId,
+            model: typeof body.model === 'string' ? body.model : '',
+            force: true,
+            apiUrl,
+            apiKey,
+            signal: abortController.signal,
+        });
+        const stats = result?.stats || {};
+        const trimSpan = s => s && typeof s === 'object' ? ({
+            spanId: s.spanId || '',
+            level: Number(s.level) || 1,
+            mode: s.mode || '',
+            trigger: s.trigger || '',
+            beforeTokens: Number(s.beforeTokens) || 0,
+            afterTokens: Number(s.afterTokens) || 0,
+            unitCount: Number(s.unitCount) || 0,
+        }) : null;
+        const replayedSpans = Array.isArray(stats.replayedSpans) ? stats.replayedSpans.map(trimSpan).filter(Boolean) : [];
+        const createdSpans = Array.isArray(stats.createdSpans) ? stats.createdSpans.map(trimSpan).filter(Boolean) : [];
+        const alreadyCompacted = Boolean(result?.changed && replayedSpans.length > 0 && createdSpans.length === 0);
+        return res.json({
+            ok: true,
+            changed: Boolean(result?.changed),
+            applied: Boolean(stats.applied),
+            alreadyCompacted,
+            skipped: Boolean(stats.skipped),
+            reason: stats.reason || '',
+            mode: stats.mode || '',
+            replayedCount: replayedSpans.length,
+            createdCount: createdSpans.length,
+            replayedSpans,
+            createdSpans,
+            beforeTokens: Number(stats.beforeTokens) || 0,
+            afterTokens: Number(stats.afterTokens) || 0,
+            savedTokens: Number(stats.savedTokens) || 0,
+            limit: Number(stats.limit) || limit,
+            autoCompactTokens: Number(stats.autoCompactTokens) || 0,
+            warnings: Array.isArray(stats.warnings) ? stats.warnings.slice(0, 10) : [],
+        });
+    } catch (e) {
+        if (abortController.signal.aborted) {
+            if (!res.headersSent) return res.status(499).json({ ok: false, error: 'aborted' });
+            return;
+        }
+        console.error('[CompactionTrigger] Error:', e);
+        if (!res.headersSent) {
+            return res.status(500).json({ ok: false, error: e?.message || '后端压缩触发失败' });
+        }
+    } finally {
+        res.off('close', onClose);
+    }
+});
+
 // 协议桥接路由：支持 OpenAI Responses API、Anthropic Messages、Gemini GenerateContent
 // 将这些协议格式的请求转换为标准 messages 数组后内部转发到 /v1/chat/completions
 const protocolBridge = require('./routes/protocolBridge');

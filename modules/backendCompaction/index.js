@@ -719,6 +719,7 @@ function createBackendCompactionEngine(engineOptions = {}) {
     const noGainMemory = engineOptions.noGainMemory || new NoGainMemory({ ttlMs: 600000 });
     const missTracker = engineOptions.missTracker || createMissTracker();
     const warnThrottleMap = new Map();
+    const inFlightForcedCompactions = new Map();
 
     function getAdaptiveCacheProbe(cfg) {
         if (engineOptions.adaptiveCacheProbe) return engineOptions.adaptiveCacheProbe;
@@ -2481,6 +2482,7 @@ function createBackendCompactionEngine(engineOptions = {}) {
         configOverride = null,
         disabled = false,
         handoffReady = false,
+        force = false,
         apiUrl = '',
         apiKey = '',
         usage = null,
@@ -2535,11 +2537,27 @@ function createBackendCompactionEngine(engineOptions = {}) {
             return emptyResult('handoff-gate-ready', mode);
         }
 
+        const isForced = Boolean(force === true && mode === 'on');
         const warnings = [];
         const store = getStore(cfg);
         const telemetry = getTelemetryLogger(cfg);
         const apiCreds = resolveApiCredentials(cfg, { apiUrl, apiKey });
         const scopeSalt = computeScopeSalt(messages, sessionId);
+        if (isForced && scopeSalt && inFlightForcedCompactions.has(scopeSalt)) {
+            return {
+                messages,
+                changed: false,
+                stats: {
+                    ...emptyResult('already-running', mode).stats,
+                    scopeSalt,
+                },
+            };
+        }
+        const forceLockKey = (isForced && scopeSalt) ? scopeSalt : '';
+        if (forceLockKey) {
+            inFlightForcedCompactions.set(forceLockKey, requestId || `manual-${startedAt}`);
+        }
+        try {
         const segOpts = {
             store,
             scopeKey: scopeSalt,
@@ -2628,7 +2646,8 @@ function createBackendCompactionEngine(engineOptions = {}) {
         // 0ms 秒换上线并升级为已激活态（staged=false），严禁在低水位偷跑插进前置历史劈爆热缓存。
         const pass1Budget = resolveCompactionBudget({ limit, hasNativeFc: initialHasNativeFc, config: cfg });
         const allowStagedReplay = Boolean(
-            initialCalibratedTokens >= pass1Budget.autoCompactTokens
+            isForced
+            || initialCalibratedTokens >= pass1Budget.autoCompactTokens
             || initialCalibratedTokens >= pass1Budget.emergencyTokens
         );
         const replayRes = replayCachedSpans(messages, store, {
@@ -2752,7 +2771,7 @@ function createBackendCompactionEngine(engineOptions = {}) {
             // 2A. T2 Recursive merge: aligned with DSH compaction — when onlyOverWatermark=true (default),
             // already-folded T1 cards stay untouched at low watermark to preserve 100% KV Prefix Cache,
             // and only merge into L2+ once totalTokens >= autoCompactTokens (or onlyOverWatermark=false).
-            const allowRecursiveNow = !cfg.recursive.onlyOverWatermark || totalTokens >= budget.autoCompactTokens;
+            const allowRecursiveNow = isForced || !cfg.recursive.onlyOverWatermark || totalTokens >= budget.autoCompactTokens;
             const spanRuns = allowRecursiveNow
                 ? findFoldableRuns(units, {
                     endLimit: Math.max(0, units.length - 1),
@@ -2760,7 +2779,7 @@ function createBackendCompactionEngine(engineOptions = {}) {
                 })
                 : [];
             for (const run of spanRuns) {
-                if (run.end - run.start < cfg.recursive.fanIn && totalTokens < budget.autoCompactTokens) {
+                if (!isForced && run.end - run.start < cfg.recursive.fanIn && totalTokens < budget.autoCompactTokens) {
                     continue;
                 }
                 // Group contiguous same-level spans within this run (or mixed when over budget).
@@ -2768,20 +2787,20 @@ function createBackendCompactionEngine(engineOptions = {}) {
                 while (groupStart < run.end) {
                     const baseLevel = Number(units[groupStart].spanMeta?.level) || 1;
                     let groupEnd = groupStart + 1;
-                    if (totalTokens < budget.autoCompactTokens) {
+                    if (!isForced && totalTokens < budget.autoCompactTokens) {
                         while (groupEnd < run.end && (Number(units[groupEnd].spanMeta?.level) || 1) === baseLevel) {
                             groupEnd += 1;
                         }
                     } else {
                         groupEnd = run.end;
                     }
-                    const minNeeded = totalTokens >= budget.autoCompactTokens ? 2 : cfg.recursive.fanIn;
+                    const minNeeded = (isForced || totalTokens >= budget.autoCompactTokens) ? 2 : cfg.recursive.fanIn;
                     if (groupEnd - groupStart >= minNeeded && baseLevel < cfg.recursive.maxDepth) {
                         const targetEnd = Math.min(groupEnd, groupStart + Math.max(minNeeded, cfg.recursive.fanIn));
                         const candidate = await mergeRecursiveSpanGroup({
                             spanUnits: units.slice(groupStart, targetEnd),
                             targetRange: { start: groupStart, end: targetEnd },
-                            trigger: 'recursive-merge',
+                            trigger: isForced ? 'manual-force' : 'recursive-merge',
                             scopeSalt,
                             phase,
                             totalTokens,
@@ -2828,7 +2847,7 @@ function createBackendCompactionEngine(engineOptions = {}) {
 
             // 2B. Mode A Forge Todo Done -> deterministic T1 (+ optional <=300c sidecar).
             const activeTurnStart = phase === 'tool_loop' ? findActiveTurnStartUnitIndex(units) : -1;
-            const allowTodoFold = phase !== 'tool_loop' || cfg.toolLoop.foldOnTodoDone;
+            const allowTodoFold = !isForced && (phase !== 'tool_loop' || cfg.toolLoop.foldOnTodoDone);
             if (allowTodoFold) {
                 const rawRuns = findFoldableRuns(units, { endLimit: units.length, rawOnly: true, phase, activeTurnStart });
                 for (let rIdx = rawRuns.length - 1; rIdx >= 0; rIdx--) {
@@ -3152,7 +3171,7 @@ function createBackendCompactionEngine(engineOptions = {}) {
             // 2D-pre (formerly 2E). Zero-LLM lossless escape hatches FIRST:
             // 1) Shrink any monstrous single payload in <5ms BEFORE paying for a 45s LLM budget-auto call.
             // 2) Algebraically reduce stale Read-Before-Edit / duplicate ReadCode payloads in <2ms.
-            if (allowBudgetFold && totalTokens >= budget.autoCompactTokens) {
+            if (allowBudgetFold && (isForced || totalTokens >= budget.autoCompactTokens)) {
                 const shrunk = tryShrinkOversizedSingleUnit({
                     units,
                     scopeSalt,
@@ -3204,10 +3223,10 @@ function createBackendCompactionEngine(engineOptions = {}) {
                 }
             }
 
-            // 2D. Budget-auto watermark fallback when totalTokens >= autoCompactTokens.
-            if (allowBudgetFold && !prefetchInFlightBelowWait && totalTokens >= budget.autoCompactTokens) {
+            // 2D. Budget-auto watermark fallback (or explicit manual force below watermark).
+            if (allowBudgetFold && (isForced || (!prefetchInFlightBelowWait && totalTokens >= budget.autoCompactTokens))) {
                 const protectedEnd = computeProtectedTailEnd(units, budget, {
-                    emergency,
+                    emergency: isForced ? true : emergency,
                     minTailUnits: 1,
                     phase,
                 });
@@ -3217,40 +3236,53 @@ function createBackendCompactionEngine(engineOptions = {}) {
                     phase,
                     activeTurnStart,
                 });
+                const minForceBellyTokens = Math.max(400, Math.min(Number(budget.minT1BellyTokens) || 1200, 1200));
                 for (const run of candidateRuns) {
                     const fullRunUnits = units.slice(run.start, run.end);
                     const fullRunTokens = sumUnitTokens(fullRunUnits);
-                    if (fullRunUnits.length < 2 && fullRunTokens < budget.minT1BellyTokens * 2) continue;
+                    if (isForced) {
+                        if (fullRunUnits.length < 1 || fullRunTokens < minForceBellyTokens) continue;
+                    } else if (fullRunUnits.length < 2 && fullRunTokens < budget.minT1BellyTokens * 2) {
+                        continue;
+                    }
 
                     // P3 Elastic scheduling: choose a natural whole-unit prefix sized to actual
                     // budget deficit + headroom instead of blindly sweeping a 180K run on a 2K overage.
-                    const elasticPlan = chooseElasticSpanEnd({
-                        runUnits: fullRunUnits,
-                        totalTokens,
-                        budget,
-                        calibrationRatio: iterCal.calibrationRatio,
-                        cfg,
-                        emergency,
-                    });
+                    // Manual force folds the full foldable raw run ahead of the protected tail.
+                    const elasticPlan = isForced
+                        ? { endOffset: fullRunUnits.length, elasticTrimmed: false, reason: 'manual-force', retainedRawTokens: 0 }
+                        : chooseElasticSpanEnd({
+                            runUnits: fullRunUnits,
+                            totalTokens,
+                            budget,
+                            calibrationRatio: iterCal.calibrationRatio,
+                            cfg,
+                            emergency,
+                        });
                     const chosenEnd = run.start + Math.max(1, Math.min(fullRunUnits.length, elasticPlan.endOffset));
                     const spanUnits = chosenEnd < run.end ? units.slice(run.start, chosenEnd) : fullRunUnits;
                     const spanTokens = chosenEnd < run.end ? sumUnitTokens(spanUnits) : fullRunTokens;
-                    if (spanUnits.length < 2 && spanTokens < budget.minT1BellyTokens * 2) continue;
+                    if (isForced) {
+                        if (spanTokens < minForceBellyTokens) continue;
+                    } else if (spanUnits.length < 2 && spanTokens < budget.minT1BellyTokens * 2) {
+                        continue;
+                    }
 
                     const spanFacts = extractUnitFacts(spanUnits);
                     const useForge = spanFacts.hasForgeTodo && !spanFacts.projectClosed;
+                    const foldTrigger = isForced ? 'manual-force' : 'budget-auto';
                     const candidate = useForge
                         ? await foldForgeT1Span({
                             spanUnits,
                             spanFacts,
                             targetRange: { start: run.start, end: chosenEnd },
-                            trigger: 'budget-auto',
+                            trigger: foldTrigger,
                             scopeSalt,
                             phase,
                             cfg,
                             store,
                             budget,
-                            emergency,
+                            emergency: isForced ? true : emergency,
                             requestModel: model,
                             apiCreds,
                             signal,
@@ -3262,13 +3294,13 @@ function createBackendCompactionEngine(engineOptions = {}) {
                             level: 1,
                             childSpanIds: [],
                             targetRange: { start: run.start, end: chosenEnd },
-                            trigger: 'budget-auto',
+                            trigger: foldTrigger,
                             scopeSalt,
                             flowlock,
                             cfg,
                             store,
                             budget,
-                            emergency,
+                            emergency: isForced ? true : emergency,
                             requestModel: model,
                             apiCreds,
                             signal,
@@ -3313,6 +3345,7 @@ function createBackendCompactionEngine(engineOptions = {}) {
             // 2F. Non-blocking Mode B Same-Prefix Async Prefetch launch at triggerRatio (default 0.70).
             if (
                 !didFoldThisIter
+                && !isForced
                 && allowBudgetFold
                 && cfg.asyncPrefetch?.enabled
                 && reqCtx?.lastDispatch?.body
@@ -3715,7 +3748,7 @@ function createBackendCompactionEngine(engineOptions = {}) {
         if (mode === 'on' && createdSpans.length > 0 && missSessionKey) {
             missTracker.seedSeenUnits(missSessionKey, initialUnits);
         }
-        if (reqCtx) {
+        if (reqCtx && !isForced) {
             reqCtx.lastOutboundEstimate = finalRawTokens;
             reqCtx.compactedTurns += 1;
             reqCtx.pendingSettlement = {
@@ -3818,6 +3851,11 @@ function createBackendCompactionEngine(engineOptions = {}) {
                 savedTokens,
             },
         };
+        } finally {
+            if (forceLockKey) {
+                inFlightForcedCompactions.delete(forceLockKey);
+            }
+        }
     }
 
     async function compactBeforeUpstream(params = {}) {
