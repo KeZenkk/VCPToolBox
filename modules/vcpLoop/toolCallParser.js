@@ -508,6 +508,7 @@ class ToolCallParser {
     let isArchery = false;
     let archeryNoReply = false;
     let markHistory = false;
+    let delivery = null;
     let river = null;
     let vref = null;
 
@@ -525,6 +526,8 @@ class ToolCallParser {
         archeryNoReply = trimmedValue === 'no_reply';
       } else if (field.key === 'ink') {
         markHistory = trimmedValue === 'mark_history';
+      } else if (field.key === 'delivery') {
+        delivery = trimmedValue.toLowerCase();
       } else if (field.key === 'river') {
         river = trimmedValue;
       } else if (field.key === 'vref') {
@@ -555,7 +558,7 @@ class ToolCallParser {
       args.maid = args.valet;
     }
 
-    return toolName ? { name: toolName, args, archery: isArchery, archeryNoReply, markHistory, river, vref } : null;
+    return toolName ? { name: toolName, ...(delivery ? { delivery } : {}), args, archery: isArchery, archeryNoReply, markHistory, river, vref } : null;
   }
 
   static _findBlockEnd(content, fromIndex) {

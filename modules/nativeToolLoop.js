@@ -84,7 +84,7 @@ function normalizeNativeVcpCalls(calls) {
         let params;
         try { params = JSON.parse(call.function.arguments); } catch { return null; }
         if (!params || typeof params !== 'object' || Array.isArray(params)) return null;
-        const { tool_name, archery, ink, river, vref, ...args } = params;
+        const { tool_name, archery, ink, river, vref, delivery, ...args } = params;
         if (tool_name !== undefined && (typeof tool_name !== 'string' || !tool_name.trim())) return null;
         let name = tool_name?.trim();
         if (!name) {
@@ -107,6 +107,7 @@ function normalizeNativeVcpCalls(calls) {
             archeryNoReply: archeryMode === 'no_reply', markHistory: typeof ink === 'string' && ink.trim() === 'mark_history',
             river: typeof river === 'string' ? river.trim() : null,
             vref: normalizedVref,
+            ...(typeof delivery === 'string' && delivery.trim() ? { delivery: delivery.trim().toLowerCase() } : {}),
             [NATIVE_CALL_ID]: call.id
         });
     }

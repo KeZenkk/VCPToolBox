@@ -340,6 +340,7 @@ class NonStreamHandler {
       return translatedContent;
     };
 
+    const intraTurnGuard = require('../vcpLoop/intraTurnGuard').createIntraTurnGuard();
     const projectOutbound = this.context.projectOutbound || projectToolBatchForUpstream;
     // round：工具循环的轮次，给断点压缩记下这一轮实际发出的请求（存档用同一份请求体，命中缓存）。
     const applyTavernOutbound = (body) => body;
@@ -374,7 +375,7 @@ class NonStreamHandler {
       } catch { /* CCE 观测绝不阻断主非流式循环 */ }
     };
     const fetchNonStreamCompletion = (body, label, round = null, hopMeta = null) => {
-      const rawProjected = applyTavernOutbound(projectOutbound(body));
+      const rawProjected = applyTavernOutbound(intraTurnGuard.projectVisible(projectOutbound(body)));
       const projected = typeof this.context.planOutbound === 'function'
         ? this.context.planOutbound(rawProjected, {
             reason: round ? undefined : (hopMeta?.phase === 'retry' ? 'retry' : undefined),
@@ -450,7 +451,7 @@ class NonStreamHandler {
     let delegationBudgetStop = null;
     const checkLoopBudget = (messages) => {
       if (!budgetGuard?.active) return null;
-      const build = () => projectOutbound({ ...originalBody, messages, stream: false });
+      const build = () => intraTurnGuard.projectVisible(projectOutbound({ ...originalBody, messages, stream: false }));
       let body = build();
       let check = budgetGuard.check(body, 'tool_loop', { silent: budgetGuard.enforcing });
       if (check.over && budgetGuard.enforcing) {
@@ -867,7 +868,8 @@ class NonStreamHandler {
           }
           currentMessagesForNonStreamLoop.push(...assistantMessages);
 
-          const combinedArcheryGroups = [...effectiveArcheryGroups, ...textProtocolErrorGroups];
+          effectiveArcheryGroups = intraTurnGuard.guardGroups(effectiveArcheryGroups, { calls: archeryCalls, hop: recursionDepth + 1 });
+        const combinedArcheryGroups = [...effectiveArcheryGroups, ...textProtocolErrorGroups];
           if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, effectiveArcheryGroups));
           else currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(combinedArcheryGroups));
 
@@ -1055,7 +1057,7 @@ class NonStreamHandler {
           });
         }
 
-        const modelResultGroups = [
+        const rawModelResultGroups = [
           ...toolResults.map((result, index) => ({
             name: normalCalls[index]?.name,
             callId: normalCalls[index]?.[NATIVE_CALL_ID],
@@ -1064,6 +1066,7 @@ class NonStreamHandler {
           ...archeryGroups,
           ...textProtocolErrorGroups
         ];
+        const modelResultGroups = intraTurnGuard.guardGroups(rawModelResultGroups, { calls: normalCalls.concat(archeryCalls), hop: recursionDepth + 1 });
         if (ownedCalls) currentMessagesForNonStreamLoop.push(...buildNativeToolMessages(nativeCalls, modelResultGroups));
         else currentMessagesForNonStreamLoop.push(await buildToolPayloadMessage(modelResultGroups, maybeTranslateToolPayloadMedia));
 
