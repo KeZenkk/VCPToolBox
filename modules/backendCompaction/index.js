@@ -2479,7 +2479,7 @@ function createBackendCompactionEngine(engineOptions = {}) {
         recursionDepth = 0,
         signal = null,
         configPath = engineOptions.configPath,
-        configOverride = null,
+        configOverride = engineOptions.configOverride || null,
         disabled = false,
         handoffReady = false,
         force = false,
@@ -2522,6 +2522,7 @@ function createBackendCompactionEngine(engineOptions = {}) {
         }
 
         const cfg = loadBackendCompactionConfig({
+            repoRoot: engineOptions.repoRoot,
             configPath,
             override: configOverride,
             seedIfMissing: engineOptions.seedIfMissing,
