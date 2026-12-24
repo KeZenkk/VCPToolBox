@@ -2005,6 +2005,7 @@ class RAGDiaryPlugin {
                 aiContent: aiContent || '',
                 dbName,
                 modifiers,
+                contextDiaryPrefixes,
                 dynamicK
             });
 
@@ -2162,11 +2163,12 @@ class RAGDiaryPlugin {
             }
 
             const cacheKey = requestCache?.riverThinking ? null : this._renderKey('hybrid', queryVector, historySegments, {
-                contextDiaryPrefixes, ghostTags, isFreshTimeConversationStart,
+                ghostTags, isFreshTimeConversationStart,
                 userContent,
                 aiContent: aiContent || '',
                 dbName,
                 modifiers,
+                contextDiaryPrefixes,
                 dynamicK
             });
 
@@ -2903,12 +2905,17 @@ class RAGDiaryPlugin {
         const dbScopeKey = diaryNames.join('|');
 
         // 1️⃣ 生成缓存键
-        const cacheKey = returnRawResults || requestCache?.riverThinking ? null
-            : this._renderKey('rag', queryVector, effectiveHistorySegments, {
-                userContent, aiContent: aiContent || '', dbName: dbScopeKey,
-                contextDiaryPrefixes, modifiers, dynamicK, kMultiplierApplied,
-                ghostTags, isFreshTimeConversationStart
-            });
+        const cacheKey = returnRawResults || requestCache?.riverThinking ? null : this._renderKey('rag', queryVector, effectiveHistorySegments, {
+            userContent,
+            aiContent: aiContent || '',
+            dbName: dbScopeKey,
+            contextDiaryPrefixes,
+            modifiers,
+            dynamicK,
+            kMultiplierApplied,
+            ghostTags,
+            isFreshTimeConversationStart
+        });
 
         // 2️⃣ 尝试从缓存获取
         // The query cache stores rendered strings, not candidate arrays or fresh Sense.
@@ -4885,6 +4892,10 @@ class RAGDiaryPlugin {
             hash.update(values);
         };
         feed(queryVector);
+        // The prefix Set also changes context filtering, independently of the query.
+        if (params.contextDiaryPrefixes instanceof Set && params.contextDiaryPrefixes.size) {
+            hash.update(JSON.stringify([...params.contextDiaryPrefixes].sort()));
+        }
         const config = this.ragParams?.RAGDiaryPlugin || {};
         if (this.shotgunHistoryEnabled !== false && historySegments?.length) {
             for (const segment of shotgunTail(historySegments, config)) feed(segment?.vector);
