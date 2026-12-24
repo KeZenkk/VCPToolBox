@@ -8,6 +8,11 @@ const RerankService = require('./RerankService.js');
 const createAIMemoBridge = require('./AIMemoBridge.js');
 const createContextBridge = require('./ContextBridge.js');
 const crypto = require('crypto');
+
+// Keep the legacy prefix count for K compensation. A prefix alone never proves equality.
+const diaryPrefix = body => body.slice(0, 80).trim();
+const diaryBodyHash = body => crypto.createHash('sha256').update(body).digest('hex');
+const normalizeDiaryBody = body => body.trim().replace(/\r\n/g, '\n');
 const TimeExpressionParser = require('./TimeExpressionParser.js');
 const MetaThinkingManager = require('./MetaThinkingManager.js');
 const SemanticGroupManager = require('./SemanticGroupManager.js');
@@ -800,13 +805,12 @@ class RAGDiaryPlugin {
     /**
      * 🌟 V4.1 新增：上下文日记去重 - 提取前缀索引
      * 扫描所有 assistant 消息中的 DailyNote create 工具调用，
-     * 提取 Content 字段的前 80 个字符作为去重索引。
+     * 按前 80 字符分桶，桶内仅保存完整正文摘要，不持有历史正文。
      * @param {Array} messages - 完整的消息数组
-     * @returns {Set<string>} 去重前缀索引集合
+     * @returns {Map<string, Set<string>>} 前缀到完整正文摘要的索引
      */
     _extractContextDiaryPrefixes(messages) {
-        const prefixes = new Set();
-        const PREFIX_LEN = 80;
+        const prefixes = new Map();
 
         for (const msg of messages) {
             if (msg.role !== 'assistant') continue;
@@ -826,7 +830,7 @@ class RAGDiaryPlugin {
                 // 这里只做最小识别：
                 // 1. 已经位于 TOOL_REQUEST 块内；
                 // 2. 块内包含 tool_name 与 DailyNote；
-                // 3. 直接定位 Content 的前 80 个字符。
+                // 3. 提取完整 Content。
                 // 不再解析 command，也不要求字段前必须有逗号或换行。
                 const lowerBlock = block.toLowerCase();
                 if (!lowerBlock.includes('tool_name')) continue;
@@ -873,12 +877,11 @@ class RAGDiaryPlugin {
                     return '';
                 };
 
-                const diaryContent = extractContent();
+                const diaryContent = normalizeDiaryBody(extractContent());
                 if (diaryContent) {
-                    const prefix = diaryContent.substring(0, PREFIX_LEN).trim();
-                    if (prefix.length > 0) {
-                        prefixes.add(prefix);
-                    }
+                    const prefix = diaryPrefix(diaryContent);
+                    if (!prefixes.has(prefix)) prefixes.set(prefix, new Set());
+                    prefixes.get(prefix).add(diaryBodyHash(diaryContent));
                 }
             }
         }
@@ -892,7 +895,7 @@ class RAGDiaryPlugin {
     /**
      * 🌟 V4.1 新增：上下文日记去重 - 过滤已在上下文中的召回结果
      * @param {Array} results - RAG 搜索结果数组 [{text, score, ...}]
-     * @param {Set<string>} prefixes - 上下文日记前缀索引
+     * @param {Map<string, Set<string>>} prefixes - 上下文日记正文索引
      * @returns {Array} 过滤后的结果
      */
     _filterContextDuplicates(results, prefixes) {
@@ -900,7 +903,6 @@ class RAGDiaryPlugin {
             return results;
         }
 
-        const PREFIX_LEN = 80;
         const before = results.length;
 
         const filtered = results.filter(r => {
@@ -924,21 +926,14 @@ class RAGDiaryPlugin {
                 resultBodies.push(body.substring(timeHeaderMatch[0].length));
             }
 
-            const resultPrefixes = resultBodies
-                .map(candidateBody => candidateBody.substring(0, PREFIX_LEN).trim())
-                .filter(Boolean);
-            if (resultPrefixes.length === 0) return true;
-
-            // 前缀匹配：检查任一正文视图是否与任一上下文前缀相同
-            for (const resultPrefix of resultPrefixes) {
-                for (const ctxPrefix of prefixes) {
-                    const compareLen = Math.min(resultPrefix.length, ctxPrefix.length);
-                    if (compareLen > 10 && resultPrefix.substring(0, compareLen) === ctxPrefix.substring(0, compareLen)) {
-                        return false; // 命中去重，过滤掉
-                    }
-                }
-            }
-            return true;
+            return !resultBodies.some(candidate => {
+                const normalized = normalizeDiaryBody(candidate);
+                const prefix = diaryPrefix(normalized);
+                if (prefix.length <= 10) return false;
+                // Legacy Set callers may provide complete short bodies. Never compare a truncated prefix.
+                if (prefixes instanceof Set) return prefixes.has(normalized);
+                return prefixes.get(prefix)?.has(diaryBodyHash(normalized)) === true;
+            });
         });
 
         const removed = before - filtered.length;
@@ -1991,6 +1986,7 @@ class RAGDiaryPlugin {
                 aiContent: aiContent || '',
                 dbName,
                 modifiers,
+                contextDiaryPrefixes,
                 dynamicK
             });
 
@@ -2147,6 +2143,7 @@ class RAGDiaryPlugin {
                 aiContent: aiContent || '',
                 dbName,
                 modifiers,
+                contextDiaryPrefixes,
                 dynamicK
             });
 
@@ -2892,6 +2889,7 @@ class RAGDiaryPlugin {
             userContent,
             aiContent: aiContent || '',
             dbName: dbScopeKey,
+            contextDiaryPrefixes,
             modifiers,
             dynamicK,
             kMultiplierApplied,
@@ -4903,7 +4901,11 @@ class RAGDiaryPlugin {
         const ghostTagString = ghostTags.map(t => `${t.isCore ? '!' : ''}${t.name}`).sort().join(',');
 
         const ranking = this._parseRerankModifiers(modifiers);
+        const context = params.contextDiaryPrefixes;
         return this.cacheManager.generateKey({
+            ...(context instanceof Map && context.size ? {
+                contextDiaryHashes: Array.from(context.values()).flatMap(bucket => [...bucket]).sort()
+            } : {}),
             ranking: ranking.useRerank ? {
                 fusionVersion: ranking.useRerankPlus ? 'independent-omega-v1' : null,
                 nativeRiverQueryEnabled: this.vectorDBManager?.config?.nativeRiverQueryEnabled === true,
