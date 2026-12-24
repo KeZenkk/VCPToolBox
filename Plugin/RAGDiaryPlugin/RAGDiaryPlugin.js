@@ -5051,8 +5051,7 @@ class RAGDiaryPlugin {
             const embeddingInput = projectContextEmbeddingInput(sanitized, 'assistant');
             const vectorInputHash = FoldingStore.hashContent(embeddingInput);
 
-            const existing = this.foldingStore.getEntry(hash);
-            if (existing?.vector && (existing.vector_input_hash ?? hash) === vectorInputHash) continue;
+            if (this.foldingStore.hasMatchingVector(hash, vectorInputHash)) continue;
 
             // 同步只消费已经存在的标准向量，不能因入库而额外调用 API。
             const vector = this._getEmbeddingFromCacheOnly(embeddingInput);

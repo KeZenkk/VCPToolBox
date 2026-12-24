@@ -120,6 +120,12 @@ class FoldingStore {
             'SELECT * FROM folding_entries WHERE content_hash = ?'
         );
 
+        // Synchronization needs identity and a readable Float32 BLOB, not its payload.
+        this._stmts.vectorInfo = this.db.prepare(`
+            SELECT vector_input_hash, typeof(vector) = 'blob' AND length(vector) % 4 = 0 AS readable
+            FROM folding_entries WHERE content_hash = ?
+        `);
+
         this._stmts.upsertVector = this.db.prepare(`
             INSERT INTO folding_entries (content_hash, text_preview, vector, vector_input_hash, summary_status, created_at, updated_at)
             VALUES (@hash, @preview, @vector, @vectorInputHash, 'none', @now, @now)
@@ -189,15 +195,28 @@ class FoldingStore {
         // 安全复制：避免 ArrayBuffer 对齐问题
         const copy = new ArrayBuffer(buf.length);
         const view = new Uint8Array(copy);
-        for (let i = 0; i < buf.length; i++) {
-            view[i] = buf[i];
-        }
+        view.set(buf);
         return new Float32Array(copy);
     }
 
     // ═══════════════════════════════════════════════════
     // 公共读写接口（通过 ContextBridge 暴露）
     // ═══════════════════════════════════════════════════
+
+    // Match the legacy fallback and touch all existing rows, including stale projections.
+    hasMatchingVector(contentHash, vectorInputHash) {
+        if (!this.db) return false;
+        try {
+            const info = this._stmts.vectorInfo.get(contentHash);
+            if (!info) return false;
+            this._stmts.touchUpdated.run(Date.now(), contentHash);
+            return !!info.readable && (info.vector_input_hash ?? contentHash) === vectorInputHash;
+        } catch (error) {
+            if (!(error instanceof Database.SqliteError)) throw error;
+            console.error(`[FoldingStore] hasMatchingVector: ${error.message}`);
+            return false;
+        }
+    }
 
     /**
      * 获取条目
