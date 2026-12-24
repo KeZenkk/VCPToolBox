@@ -102,14 +102,20 @@ class ResultDeduplicator {
         }
 
         try {
-            const hydrated = await this._hydrateMissingVectors(hardDeduplicated);
+            // Reuse only the private descriptors from this hydration, never across queries.
+            const prepared = new Map();
+            const missing = this._planHydration(hardDeduplicated, prepared);
+            const hydrated = missing.length
+                ? await this._hydrateMissingVectors(hardDeduplicated, prepared, missing)
+                : hardDeduplicated;
             const hydrationFinishedAt = performance.now();
             const semanticThreshold = this._resolveSemanticThreshold(options.semanticThreshold);
             const results = this._semanticDeduplicate(
                 hydrated,
                 queryVector,
                 semanticThreshold,
-                maxResults
+                maxResults,
+                prepared
             );
             const finishedAt = performance.now();
             const exactMs = exactFinishedAt - startedAt;
@@ -190,15 +196,16 @@ class ResultDeduplicator {
         return selected;
     }
 
-    _semanticDeduplicate(candidates, queryVector, threshold, maxResults) {
+    _semanticDeduplicate(candidates, queryVector, threshold, maxResults, prepared = null) {
         // 向量有效性和范数都只计算一次。旧实现会在 sort 比较器和每一对
         // 候选比较中重复扫描 3072 维向量，候选池较大时会放大为主要 CPU 热点。
         const queryDescriptor = this._createVectorDescriptor(queryVector);
         const ranked = candidates
             .map((candidate, index) => {
-                const descriptor = this._createVectorDescriptor(
-                    candidate?.vector || candidate?._vector
-                );
+                const value = candidate?.vector || candidate?._vector;
+                const cached = value && prepared?.get(this._getChunkId(candidate));
+                const descriptor = cached && cached.vector === value && value.length === this.config.dimension
+                    ? cached : this._createVectorDescriptor(value);
                 return {
                     candidate,
                     index,
@@ -255,21 +262,24 @@ class ResultDeduplicator {
             .map(entry => entry.candidate);
     }
 
-    async _hydrateMissingVectors(candidates) {
-        if (typeof this.hydrateChunksByIds !== 'function') return candidates;
-
-        const missingChunkIds = [];
-        const seenChunkIds = new Set();
+    _planHydration(candidates, prepared) {
+        const missing = [];
+        if (typeof this.hydrateChunksByIds !== 'function') return missing;
         for (const candidate of candidates) {
-            if (this._getCandidateVector(candidate)) continue;
-            const chunkId = this._getChunkId(candidate);
-            if (chunkId === null || seenChunkIds.has(chunkId)) continue;
-            seenChunkIds.add(chunkId);
-            missingChunkIds.push(chunkId);
+            const id = this._getChunkId(candidate);
+            if (id === null || prepared.has(id)) continue;
+            const descriptor = this._createVectorDescriptor(candidate.vector || candidate._vector);
+            prepared.set(id, descriptor);
+            if (!descriptor) missing.push(id);
         }
-        if (missingChunkIds.length === 0) return candidates;
+        // A storage await can invalidate caller-owned vectors. Keep their norms
+        // only on the synchronous path; reuse the same map for fetched rows.
+        if (missing.length) prepared.clear();
+        return missing;
+    }
 
-        const vectorByChunkId = new Map();
+    async _hydrateMissingVectors(candidates, prepared = new Map(), missingChunkIds = this._planHydration(candidates, prepared)) {
+        if (!missingChunkIds.length) return candidates;
         const batchSize = Math.max(
             1,
             Math.min(900, Number(this.config.hydrationBatchSize) || 500)
@@ -280,16 +290,17 @@ class ResultDeduplicator {
                 const batch = missingChunkIds.slice(offset, offset + batchSize);
                 const rows = await this.hydrateChunksByIds(batch);
                 for (const row of Array.isArray(rows) ? rows : []) {
-                    const vector = this._decodeStoredVector(
+                    const descriptor = this._describeStoredVector(
                         row?.vector || row?._vector
                     );
                     const chunkId = this._getChunkId(row);
-                    if (vector && chunkId !== null) {
-                        vectorByChunkId.set(chunkId, vector);
+                    if (descriptor && chunkId !== null) {
+                        prepared.set(chunkId, descriptor);
                     }
                 }
             }
         } catch (error) {
+            prepared.clear();
             console.warn(
                 '[ResultDeduplicator] Native vector hydration failed:',
                 error.message || error
@@ -298,12 +309,12 @@ class ResultDeduplicator {
         }
 
         return candidates.map(candidate => {
-            if (this._getCandidateVector(candidate)) return candidate;
             const chunkId = this._getChunkId(candidate);
             const vector = chunkId === null
                 ? null
-                : vectorByChunkId.get(chunkId);
-            return vector ? { ...candidate, _vector: vector } : candidate;
+                : prepared.get(chunkId)?.vector;
+            if (!vector || this._createVectorDescriptor(candidate.vector || candidate._vector)) return candidate;
+            return { ...candidate, _vector: vector };
         });
     }
 
@@ -404,14 +415,6 @@ class ResultDeduplicator {
         return Number.isSafeInteger(numeric) && numeric > 0 ? numeric : null;
     }
 
-    _getCandidateVector(candidate) {
-        return this._toValidVector(candidate?.vector || candidate?._vector);
-    }
-
-    _toValidVector(value) {
-        return this._createVectorDescriptor(value)?.vector || null;
-    }
-
     _createVectorDescriptor(value) {
         if (!value || typeof value.length !== 'number') return null;
         if (value.length !== this.config.dimension) return null;
@@ -432,23 +435,16 @@ class ResultDeduplicator {
         };
     }
 
-    _decodeStoredVector(value) {
-        if (!value) return null;
-        if (value instanceof Float32Array) return this._toValidVector(value);
-
-        if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+    _describeStoredVector(value) {
+        if (value instanceof Uint8Array) {
             const expectedBytes = this.config.dimension * Float32Array.BYTES_PER_ELEMENT;
             if (value.byteLength !== expectedBytes) return null;
-            const copied = Buffer.from(value);
-            const vector = new Float32Array(
-                copied.buffer,
-                copied.byteOffset,
-                this.config.dimension
-            );
-            return this._toValidVector(new Float32Array(vector));
+            // Copy exactly the byte view once, including unaligned Buffer slices.
+            const vector = new Float32Array(this.config.dimension);
+            new Uint8Array(vector.buffer).set(value);
+            return this._createVectorDescriptor(vector);
         }
-
-        return this._toValidVector(value);
+        return this._createVectorDescriptor(value);
     }
 
     _normalizeText(value) {
