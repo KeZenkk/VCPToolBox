@@ -207,6 +207,19 @@ function isMetaThinkingV3Message(message) {
     return lines.length > 0 && lines.every(line => VCP_META_THINKING_V3_LINE_REGEX.test(line));
 }
 
+// Only the standalone envelope emitted by the tool loop, never mixed text or attachments.
+function isToolStatusSummary(message) {
+    if (message?.role !== 'user') return false;
+    const body = message.content;
+    const text = typeof body === 'string' ? body :
+        Array.isArray(body) && body.length === 1 && body[0]?.type === 'text' ? body[0].text : null;
+    if (typeof text !== 'string' || !text.trimStart().startsWith('[本轮工具调用摘要:]')) return false;
+    const lines = text.trim().split(/\r?\n/);
+    return lines.length === 3 && lines[0] === '[本轮工具调用摘要:]' && lines[2] === '[本轮工具调用摘要结束]'
+        && lines[1].endsWith('。') && lines[1].slice(0, -1).split('；').every(item =>
+            /^[^\s；]+ 调用(?:成功|失败|超时|拒绝)(?: \(记录ID: [^\s()；]+\))?$/.test(item));
+}
+
 function findLastRealUserMessage(messages, options = {}) {
     if (!Array.isArray(messages)) {
         return { index: -1, rawContent: '', sanitizedContent: '' };
@@ -239,6 +252,7 @@ function findLastRealUserMessage(messages, options = {}) {
             continue;
         }
 
+        if (options.skipToolStatus && isToolStatusSummary(message)) continue;
         if (skipToolPayload && VCP_TOOL_PAYLOAD_PREFIX_REGEX.test(rawContent.trim())) {
             continue;
         }
@@ -1318,6 +1332,7 @@ module.exports = {
     isMetaThinkingV3Message,
     stripSystemNotificationBlocks,
     findLastRealUserMessage,
+    isToolStatusSummary,
     resolveDynamicFoldProtocol,
     resolveStaticFoldLite,
     resolveStaticFoldFull

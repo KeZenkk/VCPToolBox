@@ -10,7 +10,7 @@
 const crypto = require('crypto');
 const { extractTextFromContent } = require('./MessageContentUtils');
 const { projectContextEmbeddingInput } = require('../../modules/contextEmbeddingInput');
-const { isMetaThinkingV3Message } = require('../../modules/messageProcessor');
+const { isMetaThinkingV3Message, isToolStatusSummary } = require('../../modules/messageProcessor');
 
 class ContextVectorManager {
     constructor(plugin, maxVectorMapSize = 1000) {
@@ -51,7 +51,7 @@ class ContextVectorManager {
         if (msg?.role !== 'user') return false;
         const text = this._extractContent(msg);
         if (
-            msg.__vcpMetaThinkingV3__
+            msg.__vcpMetaThinkingV3__ || isToolStatusSummary(msg)
             || /^\s*\[系统/.test(text)
             || /^\s*<!--\s*VCP_TOOL_PAYLOAD\s*-->/.test(text)
         ) {
@@ -61,7 +61,7 @@ class ContextVectorManager {
             for (let j = index + 1; j < messages.length; j++) {
                 const next = messages[j];
                 if (!next || next.role === 'assistant') break;
-                if (next.role !== 'user' || next.__vcpMetaThinkingV3__ || isMetaThinkingV3Message(next)) continue;
+                if (next.role !== 'user' || next.__vcpMetaThinkingV3__ || isToolStatusSummary(next) || isMetaThinkingV3Message(next)) continue;
                 const nextText = this._extractContent(next);
                 if (/^\s*\[系统/.test(nextText) || /^\s*<!--\s*VCP_TOOL_PAYLOAD\s*-->/.test(nextText)) continue;
                 return true;

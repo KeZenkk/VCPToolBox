@@ -27,6 +27,7 @@ const BM25QueryOptimizer = require('./BM25QueryOptimizer.js');
 const { projectContextEmbeddingInput } = require('../../modules/contextEmbeddingInput');
 const {
     findLastRealUserMessage,
+    isToolStatusSummary,
     isBetaSystemUserText,
     isMetaThinkingV3Message,
     isSystemNotificationText
@@ -1060,6 +1061,7 @@ class RAGDiaryPlugin {
             // ::BM25 的查询输入严格使用“最新真实 user 发言 + sanitizeForEmbedding 净化后”的文本，
             // 与主 RAG 链路中的 userContent 口径保持一致，不拼接历史 user 消息。
             const directLatestUserMessage = findLastRealUserMessage(messages, {
+                skipToolStatus: true,
                 sanitize: this.sanitizeForEmbedding.bind(this)
             });
             const directTextResult = await this.directDiaryTextProcessor.tryProcessMessages(messages, {
@@ -1150,9 +1152,7 @@ class RAGDiaryPlugin {
             // V3.4: 跳过特殊的 "系统邀请指令" user 消息
             // 🧪 BETA: 同时跳过通过 BETA 通道识别为占位符承载体的 user 消息（[系统xxx]，但 [系统通知] 除外）
             // ✅ 统一修复：如果独立 [系统通知] 块清理后为空，继续向前寻找真正 user 输入。
-            const lastUserMessage = findLastRealUserMessage(messages, {
-                sanitize: this.sanitizeForEmbedding.bind(this)
-            });
+            const lastUserMessage = directLatestUserMessage;
             const lastUserMessageIndex = lastUserMessage.index;
             const lastAiMessageIndex = messages.findLastIndex(m => m.role === 'assistant');
             const assistantMessageCount = messages.filter(m => m.role === 'assistant').length;
