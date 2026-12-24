@@ -40,6 +40,20 @@ dayjs.extend(utc);
 dayjs.extend(timezone);
 
 const DEFAULT_TIMEZONE = process.env.DEFAULT_TIMEZONE || 'Asia/Shanghai';
+// Reuse the zone formatter, never the day: ::Time keys must roll over at local midnight.
+let cacheDayFormatter;
+function queryCacheDay(now = new Date()) {
+    cacheDayFormatter ??= new Intl.DateTimeFormat('sv-SE', {
+        timeZone: DEFAULT_TIMEZONE, calendar: 'gregory', numberingSystem: 'latn',
+        year: 'numeric', month: '2-digit', day: '2-digit'
+    });
+    return cacheDayFormatter.format(now);
+}
+
+function shotgunTail(segments, config) {
+    const limit = Math.max(0, parseInt(config.shotgunHistorySegmentLimit, 10) || 3);
+    return (segments || []).slice(-limit);
+}
 // 日记日期在配置时区的零点只取决于日期字符串，按字符串复用，
 // 避免 ::Time 每次请求对日记本里的每篇日记重做一次时区换算。
 const diaryDayStartMs = new Map();
@@ -1985,8 +1999,8 @@ class RAGDiaryPlugin {
 
             const lastLimit = this._extractLastLimit(modifiers);
 
-            // ✅ 新增：为<<>>模式生成缓存键
-            const cacheKey = this._generateCacheKey({
+            // Direct text, gated retrieval and ordinary RAG must not share entries.
+            const cacheKey = this._renderKey('direct', queryVector, null, {
                 userContent,
                 aiContent: aiContent || '',
                 dbName,
@@ -2141,8 +2155,14 @@ class RAGDiaryPlugin {
             }
             processedDiaries.add(dbName);
 
-            // ✅ 新增：为《《》》模式生成缓存键
-            const cacheKey = this._generateCacheKey({
+            // Role counts change independently of the content cache key.
+            if (!this._evaluateRoleValve(modifiers, messages)) {
+                processingPromises.push(Promise.resolve({ placeholder, content: '' }));
+                continue;
+            }
+
+            const cacheKey = requestCache?.riverThinking ? null : this._renderKey('hybrid', queryVector, historySegments, {
+                contextDiaryPrefixes, ghostTags, isFreshTimeConversationStart,
                 userContent,
                 aiContent: aiContent || '',
                 dbName,
@@ -2151,8 +2171,8 @@ class RAGDiaryPlugin {
             });
 
             // ✅ 尝试从缓存获取
-            const cachedResult = requestCache?.riverThinking && /::RiverMemo(?=(?::\d+(?:\.\d+)?)?(?:$|::))/i.test(modifiers)
-                ? null : this._getCachedResult(cacheKey);
+            // RiverMemo is the default even without a suffix. Rendered text carries no request-local Sense.
+            const cachedResult = requestCache?.riverThinking ? null : this._getCachedResult(cacheKey);
             if (cachedResult) {
                 if (Array.isArray(requestCache?.v3ActiveDiaryChunks) && Array.isArray(cachedResult.v3ActiveDiaryChunks) && cachedResult.v3ActiveDiaryChunks.length > 0) {
                     requestCache.v3ActiveDiaryChunks.push(...cachedResult.v3ActiveDiaryChunks);
@@ -2185,11 +2205,6 @@ class RAGDiaryPlugin {
                         const isAIMemoPlus = shouldUseAIMemo && aiMemoInfo.isPlus;
                         const presetName = aiMemoInfo.presetName;
 
-                        // 🌟 V4.2: RoleValve 检查
-                        if (!this._evaluateRoleValve(modifiers, messages)) {
-                            console.log(`[RAGDiaryPlugin] RoleValve blocked hybrid [[${dbName}]] retrieval (threshold met).`);
-                            return { placeholder, content: '' };
-                        }
 
                         if (shouldUseAIMemo) {
                             console.log(`[RAGDiaryPlugin] AIMemo${isAIMemoPlus ? '+' : ''} licensed and activated for "${dbName}" in hybrid mode${presetName ? ` (预设: ${presetName})` : ''}. Similarity: ${finalSimilarity.toFixed(4)} >= ${localThreshold}`);
@@ -2888,26 +2903,16 @@ class RAGDiaryPlugin {
         const dbScopeKey = diaryNames.join('|');
 
         // 1️⃣ 生成缓存键
-        const cacheKey = this._generateCacheKey({
-            userContent,
-            aiContent: aiContent || '',
-            dbName: dbScopeKey,
-            modifiers,
-            dynamicK,
-            kMultiplierApplied,
-            ghostTags, // 🌟 修复 2.4：将外部的 ghostTags 传入生成器
-            isFreshTimeConversationStart,
-            shotgunDecayFactor: this.ragParams?.RAGDiaryPlugin?.shotgunDecayFactor,
-            shotgunHistorySegmentLimit: this.ragParams?.RAGDiaryPlugin?.shotgunHistorySegmentLimit,
-            nativeTimePerDiaryLimit: this.ragParams?.RAGDiaryPlugin
-                ?.nativeTimeCandidates?.perDiaryLimit,
-            nativeTimeGlobalLimit: this.ragParams?.RAGDiaryPlugin
-                ?.nativeTimeCandidates?.globalLimit
-        });
+        const cacheKey = returnRawResults || requestCache?.riverThinking ? null
+            : this._renderKey('rag', queryVector, effectiveHistorySegments, {
+                userContent, aiContent: aiContent || '', dbName: dbScopeKey,
+                contextDiaryPrefixes, modifiers, dynamicK, kMultiplierApplied,
+                ghostTags, isFreshTimeConversationStart
+            });
 
         // 2️⃣ 尝试从缓存获取
-        // River 元思考需要本轮原生观测，不能把历史正文缓存当作有效 Sense。
-        const cachedResult = requestCache?.riverThinking && /::RiverMemo(?=(?::\d+(?:\.\d+)?)?(?:$|::))/i.test(modifiers)
+        // The query cache stores rendered strings, not candidate arrays or fresh Sense.
+        const cachedResult = returnRawResults || requestCache?.riverThinking
             ? null : this._getCachedResult(cacheKey);
         if (cachedResult) {
             // 缓存命中时同步回灌同轮个人记忆桥 chunkId，防止 V3 日记桥在缓存命中轮次静默丢失
@@ -3158,16 +3163,11 @@ class RAGDiaryPlugin {
             }
 
             const shotgunConfig = this.ragParams?.RAGDiaryPlugin || {};
-            const historySegmentLimit = Math.max(
-                0,
-                parseInt(shotgunConfig.shotgunHistorySegmentLimit, 10) || 3
-            );
             const rawDecayFactor = Number(shotgunConfig.shotgunDecayFactor);
             const decayFactor = Number.isFinite(rawDecayFactor)
                 ? Math.max(0, Math.min(1, rawDecayFactor))
                 : 0.85;
-            const nativeHistorySegments = (effectiveHistorySegments || [])
-                .slice(-historySegmentLimit)
+            const nativeHistorySegments = shotgunTail(effectiveHistorySegments, shotgunConfig)
                 .map((segment, index, selected) => ({
                     vector: segment.vector,
                     weight: Math.pow(
@@ -3456,12 +3456,11 @@ class RAGDiaryPlugin {
 
             if (effectiveHistorySegments && effectiveHistorySegments.length > 0) {
                 const config = this.ragParams?.RAGDiaryPlugin || {};
-                const historySegmentLimit = Math.max(0, parseInt(config.shotgunHistorySegmentLimit, 10) || 3);
+                const recentSegments = shotgunTail(effectiveHistorySegments, config);
                 const rawDecayFactor = Number(config.shotgunDecayFactor);
                 const decayFactor = Number.isFinite(rawDecayFactor)
                     ? Math.max(0, Math.min(1, rawDecayFactor))
                     : 0.85;
-                const recentSegments = effectiveHistorySegments.slice(-historySegmentLimit);
                 recentSegments.forEach((seg, idx) => {
                     const distance = recentSegments.length - idx;
                     const weightMultiplier = Math.pow(decayFactor, distance);
@@ -4874,6 +4873,31 @@ class RAGDiaryPlugin {
     //## Cache System - 缓存系统（使用 CacheManager）
     //####################################################################################
 
+    // Rendered text depends on both the gate and the actual vectors, not only the latest words.
+    _renderKey(scope, queryVector, historySegments, params) {
+        if (!this.queryCacheEnabled) return null;
+        const hash = crypto.createHash('sha256');
+        const feed = vector => {
+            if (!vector?.length) { hash.update('empty;'); return; }
+            const values = vector instanceof Float32Array || vector instanceof Float64Array
+                ? vector : Float64Array.from(vector);
+            hash.update(`${values.BYTES_PER_ELEMENT}:${values.length}:`);
+            hash.update(values);
+        };
+        feed(queryVector);
+        const config = this.ragParams?.RAGDiaryPlugin || {};
+        if (this.shotgunHistoryEnabled !== false && historySegments?.length) {
+            for (const segment of shotgunTail(historySegments, config)) feed(segment?.vector);
+        }
+        return this._generateCacheKey({
+            shotgunDecayFactor: config.shotgunDecayFactor,
+            shotgunHistorySegmentLimit: config.shotgunHistorySegmentLimit,
+            nativeTimePerDiaryLimit: config.nativeTimeCandidates?.perDiaryLimit,
+            nativeTimeGlobalLimit: config.nativeTimeCandidates?.globalLimit,
+            ...params, renderScope: scope, vectorDigest: hash.digest('hex')
+        });
+    }
+
     _generateCacheKey(params) {
         const {
             userContent = '',
@@ -4897,7 +4921,7 @@ class RAGDiaryPlugin {
         } = params;
 
         const currentDate = modifiers.includes('::Time')
-            ? dayjs().tz(DEFAULT_TIMEZONE).format('YYYY-MM-DD')
+            ? queryCacheDay()
             : 'static';
 
         const ghostTagString = ghostTags.map(t => `${t.isCore ? '!' : ''}${t.name}`).sort().join(',');
@@ -4930,17 +4954,19 @@ class RAGDiaryPlugin {
             shotgun_history_limit: shotgunHistorySegmentLimit,
             shotgun_history_enabled: this.shotgunHistoryEnabled !== false,
             native_time_per_diary_limit: nativeTimePerDiaryLimit,
-            native_time_global_limit: nativeTimeGlobalLimit
+            native_time_global_limit: nativeTimeGlobalLimit,
+            render_scope: params.renderScope,
+            vector_digest: params.vectorDigest
         });
     }
 
     _getCachedResult(cacheKey) {
-        if (!this.queryCacheEnabled) return null;
+        if (!this.queryCacheEnabled || cacheKey == null) return null;
         return this.cacheManager.get('query', cacheKey);
     }
 
     _setCachedResult(cacheKey, result) {
-        if (!this.queryCacheEnabled) return;
+        if (!this.queryCacheEnabled || cacheKey == null) return;
         this.cacheManager.set('query', cacheKey, result);
     }
 

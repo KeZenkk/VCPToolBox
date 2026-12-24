@@ -27,11 +27,15 @@ test('audit real Rust store through KBM and RAG message injection', async () => 
     try {
         await kb.initialize();
         clearTimeout(kb.tagMemoEngine._postStartupDerivedRefreshTimer);
+        // Warped AGS needs three distinct positive neighbours per covered tag.
+        const tagRows = [['alpha','beta','gamma','delta'], ['beta','gamma','delta','epsilon'], ['gamma','delta','epsilon','zeta']];
+        const vectors = { alpha:[1,0,0,0], beta:[.8,.6,0,0], gamma:[.8,0,.6,0],
+            delta:[.8,0,0,.6], epsilon:[.8,.36,.48,0], zeta:[.8,0,.36,.48] };
         const contents = [
-            '[2026-10-18] - Audit\nalpha memory about database migration\nTag: alpha, beta',
-            '[2026-10-17] - Audit\nbeta memory about native queries\nTag: beta, gamma',
-            '[2026-10-16] - Audit\noutside permission sentinel\nTag: gamma'
-        ];
+            '[2026-10-18] - Audit\nalpha memory about database migration',
+            '[2026-10-17] - Audit\nbeta memory about native queries',
+            '[2026-10-16] - Audit\noutside permission sentinel'
+        ].map((text, i) => text + '\nTag: ' + tagRows[i].join(', '));
         const names = ['A', 'B', 'Outside'];
         const files = contents.map((content, i) => {
             const relative = `${names[i]}/note.md`;
@@ -40,8 +44,7 @@ test('audit real Rust store through KBM and RAG message injection', async () => 
             return {
                 path: relative, diaryName: names[i], checksum: `audit-${i}`,
                 mtime: 1, size: Buffer.byteLength(content), expectedVersion: 0,
-                chunkStart: i, chunkCount: 1, tagStart: i * 2,
-                tagCount: i === 2 ? 1 : 2
+                chunkStart: i, chunkCount: 1, tagStart: i * 4, tagCount: 4
             };
         });
         await kb.commitIngestionBatch({
@@ -49,11 +52,11 @@ test('audit real Rust store through KBM and RAG message injection', async () => 
             files, chunks: contents.map((content, i) => ({
                 content, chunkIndex: 0, vectorSlot: i
             })),
-            tags: ['alpha', 'beta', 'beta', 'gamma', 'gamma'].map((name, i) => ({
-                name, position: i % 2 + 1, vectorSlot: i
+            tags: tagRows.flat().map((name, i) => ({
+                name, position: i % 4 + 1, vectorSlot: i
             }))
         }, new Float32Array([1,0,0,0, 0.8,0.6,0,0, 0.6,0.5,0.5,0]),
-        new Float32Array([1,0,0,0, 0.8,0.6,0,0, 0.8,0.6,0,0, 0,1,0,0, 0,1,0,0]));
+        new Float32Array(tagRows.flat().flatMap(name => vectors[name])));
         assert.equal(await kb.tagMemoEngine.doMatrixRebuild({ reason: 'audit' }), true);
         const native = await kb.executeNativeRiverQuery(
             { text: 'alpha migration', vector: query },
@@ -155,7 +158,7 @@ test('audit real Rust store through KBM and RAG message injection', async () => 
         assert.match(timeText, /memory/);
         console.log('[CHAIN AUDIT] plugin Time/Associate suffix pipeline passed');
 
-        // Reproduce cache mode collision without changing production behavior.
+        // Raw reads and request-local observations cannot use a rendered cache hit.
         rag.queryCacheEnabled = true;
         rag.cacheManager.createCache('query');
         const options = {
@@ -165,8 +168,8 @@ test('audit real Rust store through KBM and RAG message injection', async () => 
         };
         await rag._processRAGPlaceholder(options);
         const raw = await rag._processRAGPlaceholder({ ...options, returnRawResults: true });
-        assert.equal(typeof raw, 'string', 'audit reproduction: raw request receives cached formatted text');
-        console.log('[CHAIN AUDIT] CONFIRMED raw-result cache type collision');
+        assert(Array.isArray(raw) && raw.length > 0, 'raw results must bypass formatted text cache');
+        assert.match(raw[0].text, /alpha memory/);
 
         const defaultOptions = { ...options, modifiers: '', userContent: 'default sense cache' };
         const firstRequest = rag._createRequestCache();
@@ -176,21 +179,21 @@ test('audit real Rust store through KBM and RAG message injection', async () => 
         const nextRequest = rag._createRequestCache();
         nextRequest.riverThinking = { config: rag.riverThinkingConfig, observations: [], deferred: [] };
         await rag._processRAGPlaceholder({ ...defaultOptions, requestCache: nextRequest });
-        assert.equal(nextRequest.riverThinking.observations.length, 0);
-        console.log('[CHAIN AUDIT] CONFIRMED default River cache skips request Sense');
+        assert.equal(nextRequest.riverThinking.observations.length, 1, 'default River needs fresh Sense on cache hit');
 
         // Reproduce silent engine misreport after actual native artifact invalidation.
         kb.tagMemoV10Engine.invalidateArtifact('audit-degradation');
         const degraded = await kb.executeNativeRiverQuery(
             { text: 'degraded', vector: query }, { diaryNames: ['A'], topK: 1 }
         );
-        assert.equal(degraded.diagnostics.retrievalEngine, 'knn');
+        assert.equal(degraded.diagnostics.degraded, true);
+        assert.equal(degraded.diagnostics.retrievalEngine, 'warped_ann');
         const bridge = await rag.getContextBridge().retrieveDiary({
             diaryNames: ['A'], queryVector: query, fallback: 'none'
         });
-        assert.equal(bridge.results[0].retrievalEngine, 'knn');
+        assert.equal(bridge.results[0].retrievalEngine, degraded.diagnostics.retrievalEngine);
         assert.equal(bridge.meta.riverMemoUsed, true);
-        console.log('[CHAIN AUDIT] CONFIRMED bridge reports RiverMemo for degraded KNN');
+        console.log('[CHAIN AUDIT] CONFIRMED bridge reports RiverMemo for degraded ANN');
     } finally {
         rag.shutdown();
         await kb.shutdown();
