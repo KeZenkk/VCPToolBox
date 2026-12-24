@@ -33,6 +33,7 @@ const {
 } = require('../../modules/messageProcessor.js');
 
 
+const datedEvent = require('./DatedEvent');
 const dayjs = require('dayjs');
 const utc = require('dayjs/plugin/utc');
 const timezone = require('dayjs/plugin/timezone');
@@ -3035,6 +3036,7 @@ class RAGDiaryPlugin {
         // Core 锚点只在最终共享感应阶段注入，候选检索不增强。
 
         let candidates = [];
+        let eventBatch;
         let riverMemoInfoForBroadcast = null;
         let riverMemoAlreadyRanked = false;
         let nativeParallelRanked = false;
@@ -3329,6 +3331,10 @@ class RAGDiaryPlugin {
             riverMemoAlreadyRanked = true;
             metadata.retrievalEngine = nativeResult.diagnostics?.degraded ? 'warped_ann' : 'rivermemo_v5';
             metadata.engine = metadata.retrievalEngine === 'warped_ann' ? '双曲 ANN' : 'RiverMemo V5';
+            if (/::DatedEvent(?=::|$)/i.test(modifiers) && !returnRawResults && !useRerank && !useExpand && !useAssociate
+                && !isFreshTimeConversationStart && !nativeResult.diagnostics?.degraded) {
+                eventBatch = nativeResult.results;
+            }
             riverMemoInfoForBroadcast = {
                 version: 'rivermemo_v5',
                 retrievalEngine: metadata.retrievalEngine,
@@ -3616,6 +3622,29 @@ class RAGDiaryPlugin {
             };
             riverMemoInfoForBroadcast = { ...riverMemoInfoForBroadcast, nativeRerank: diagnostics };
             console.log(`[RAGDiaryPlugin] Green lane RRF: diaries=${dbScopeKey}, backend=${useJev ? 'jev' : 'rerank'}, httpReadyMs=${diagnostics.httpReadyMs ?? 'n/a'}, totalMs=${diagnostics.totalMs}, returned=${finalResultsForBroadcast.length}, degraded=${!!external.error}.`);
+        }
+
+        // Keep the mainline semantic lane and K. A unique dated title can protect one
+        // time slot before final deduplication; separately loaded evidence needs full dedup.
+        if (/::DatedEvent(?=::|$)/i.test(modifiers) && useTime && !returnRawResults
+            && !useTimeDecay && !useBM25 && !useAssociate && !useExpand
+            && !options.manualLookup && !truncateThreshold && eventBatch && finalK >= 2 && !isFreshTimeConversationStart) {
+            const plan = datedEvent.intent(userContent, timeRanges, DEFAULT_TIMEZONE);
+            if (plan) {
+                try {
+                    const adjusted = await datedEvent.protect(this, {
+                        plan, names: diaryNames, cache: requestCache, prefixes: contextDiaryPrefixes,
+                        ranked: candidates, selected: finalResultsForBroadcast, batch: eventBatch,
+                        vector: finalQueryVector, k: finalK
+                    });
+                    if (adjusted) {
+                        finalResultsForBroadcast = adjusted.rows;
+                        console.log('[DatedEvent] time slot selected: ' + (adjusted.reused ? 'native' : 'local'));
+                    }
+                } catch (error) {
+                    console.warn('[DatedEvent] optional time lookup unavailable, keeping original selection:', error.name);
+                }
+            }
         }
 
         // 统一添加 source 标识并格式化；时间路 chunk 缺 date 时从本请求已加载的日期索引补上。
