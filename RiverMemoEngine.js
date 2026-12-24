@@ -18,7 +18,23 @@ function candidateId(candidate) {
     return Number.isFinite(id) && id > 0 ? id : null;
 }
 
+// NativeRiverQueryTask v1 ranks only survivors of one pairwise cosine pass
+// in one read transaction. No proof survives cloning, serialization or a new batch.
+const distinctBatches = new WeakMap();
 class RiverMemoEngine {
+    static coversDisplay(batch, rows, threshold, dimension) {
+        const proof = distinctBatches.get(batch);
+        if (!proof || proof.dimension !== dimension || dimension > 65536
+            || !(threshold > proof.threshold + 1e-6) || rows.length > batch.length) return false;
+        const byId = proof.rows;
+        return rows.every(row => {
+            const source = byId.get(row.chunkId);
+            return source && source.id === row.id && source.text === row.text
+                && source.fullPath === row.fullPath && source.fileId === row.fileId
+                && source.diaryName === row.diaryName && !row.vector && !row._vector;
+        });
+    }
+
     constructor(v10Engine, options = {}) {
         if (!v10Engine) {
             throw new TypeError('RiverMemoEngine requires a TagMemoV10Engine runtime');
@@ -209,6 +225,7 @@ class RiverMemoEngine {
         const nativeKnowledgeRuntime = options.nativeKnowledgeRuntime || null;
         const jointRequested = options.nativeJointQuery === true;
         let jointUsed = false;
+        let jointThreshold = null;
         let jointFallbackReason = null;
         let nativePayload;
 
@@ -300,6 +317,7 @@ class RiverMemoEngine {
                         );
                     }
                     jointUsed = true;
+                    jointThreshold = nativeSemanticThreshold;
                 } catch (error) {
                     if (options.nativeJointFallbackToLegacy === false) throw error;
                     jointFallbackReason =
@@ -472,6 +490,21 @@ class RiverMemoEngine {
             });
         });
 
+        const joint = nativeResult.diagnostics?.nativeQuery;
+        const ann = joint?.ann;
+        if (jointUsed && joint?.schema === 'vcp-native-river-query-v1' && results.length > 1
+            && ann?.semanticEnabled === true && ann.missingVectors === 0
+            && ann.hydratedVectors >= ann.returnedCandidates && ann.returnedCandidates >= results.length
+            && ann.semanticComparisons >= ann.returnedCandidates * (ann.returnedCandidates - 1) / 2
+            && results.every(x => Number.isSafeInteger(x.chunkId) && x.chunkId > 0 && x.text && x.fullPath
+                && !x.vector && !x._vector)) {
+            // Snapshot the identity, not the mutable result objects.
+            const rows = new Map(results.map(({ chunkId, id, text, fullPath, fileId, diaryName }) =>
+                [chunkId, { id, text, fullPath, fileId, diaryName }]));
+            if (rows.size === results.length && Number.isFinite(jointThreshold)) {
+                distinctBatches.set(results, { rows, threshold: jointThreshold, dimension: this.runtime.config.dimension });
+            }
+        }
         return Object.freeze({
             schema: RESULT_SCHEMA,
             version: VERSION,

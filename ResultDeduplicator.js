@@ -101,6 +101,18 @@ class ResultDeduplicator {
             return hardDeduplicated.slice(0, maxResults);
         }
 
+        // This path is for rendered text only. Raw callers still need _vector.
+        // The semantic pass cannot suppress a stricter survivor subset, but
+        // source priority and stable score ordering must still be applied.
+        if (stage === 'final-output' && options.displayBatch && maxResults >= hardDeduplicated.length
+            && require('./RiverMemoEngine').coversDisplay(options.displayBatch, hardDeduplicated,
+                this._resolveSemanticThreshold(options.semanticThreshold), this.config.dimension)) {
+            const ordered = hardDeduplicated.map((candidate,index) => ({candidate,index}))
+                .sort((a,b) => this._compareOutputOrder(a,b));
+            console.log(`[ResultDeduplicator] stage=final-output: ${candidates.length} input -> ${ordered.length} exact -> ${ordered.length} semantic (native subset).`);
+            return ordered.map(entry => entry.candidate);
+        }
+
         try {
             const hydrated = await this._hydrateMissingVectors(hardDeduplicated);
             const hydrationFinishedAt = performance.now();

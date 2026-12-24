@@ -647,7 +647,7 @@ this.tagMemoV10Engine = new TagMemoV10Engine(
             console.log('[KnowledgeBase] ✅ RAG 热调控参数已加载');
             if (this.resultDeduplicator) {
                 this.resultDeduplicator.updateConfig(
-                    this.ragParams.KnowledgeBaseManager?.resultDeduplication || {}
+                    { ...this.ragParams.KnowledgeBaseManager?.resultDeduplication, dimension: this.config.dimension }
                 );
             }
             if (this.tagMemoEngine) this.tagMemoEngine.updateRagParams(this.ragParams);

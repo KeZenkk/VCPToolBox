@@ -3037,6 +3037,7 @@ class RAGDiaryPlugin {
         let candidates = [];
         let riverMemoInfoForBroadcast = null;
         let riverMemoAlreadyRanked = false;
+        let displayBatch;
         let nativeParallelRanked = false;
         const useGreenLane = useRerankPlus
             && this.vectorDBManager?.config?.nativeRiverQueryEnabled === true
@@ -3326,6 +3327,10 @@ class RAGDiaryPlugin {
                 })),
                 contextDiaryPrefixes
             );
+            if (!returnRawResults && !useRerank && !useExpand && !useAssociate
+                && !isFreshTimeConversationStart && !nativeResult.diagnostics?.degraded) {
+                displayBatch = nativeResult.results;
+            }
             riverMemoAlreadyRanked = true;
             metadata.retrievalEngine = nativeResult.diagnostics?.degraded ? 'warped_ann' : 'rivermemo_v5';
             metadata.engine = metadata.retrievalEngine === 'warped_ann' ? '双曲 ANN' : 'RiverMemo V5';
@@ -3681,6 +3686,7 @@ class RAGDiaryPlugin {
                 finalQueryVector,
                 {
                     stage: 'final-output',
+                    displayBatch,
                     semantic: true,
                     semanticThreshold: finalDedupConfig.finalSemanticThreshold ?? 0.97,
                     maxResults: Math.max(1, finalResultsForBroadcast.length)
